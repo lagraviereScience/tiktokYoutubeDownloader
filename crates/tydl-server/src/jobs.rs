@@ -13,13 +13,15 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tydl_core::{
-    unique_media_filename, unique_mp4_filename, EncoderKind, ItemStatus, JobStage, LinkKind,
-    Platform, QualityPreset, ValidatedLink,
+    unique_media_filename, unique_mp4_filename, AudioStrategy, EncoderKind, ItemStatus, JobStage,
+    LinkKind, Platform, QualityPreset, ValidatedLink,
 };
 use uuid::Uuid;
 
 use crate::db::{JobItemRecord, JobRecord};
-use crate::ffmpeg::{extract_audio_only, probe_media, transcode_to_mp4, TranscodeRequest};
+use crate::ffmpeg::{
+    can_direct_deliver_mp4, extract_audio_only, probe_media, transcode_to_mp4, TranscodeRequest,
+};
 use crate::retention::directory_size_bytes;
 use crate::state::{lock_unpoison, AppState};
 use crate::ytdlp::{download_audio, download_video, resolve_url};
@@ -404,6 +406,7 @@ struct OutcomeSummary {
     used_nvenc: bool,
     used_cpu_fallback: bool,
     used_cpu: bool,
+    used_direct: bool,
     used_stream_copy: bool,
     was_cancelled: bool,
 }
@@ -419,6 +422,7 @@ async fn collect_item_outcomes(
         used_nvenc: false,
         used_cpu_fallback: false,
         used_cpu: false,
+        used_direct: false,
         used_stream_copy: false,
         was_cancelled: false,
     };
@@ -427,6 +431,7 @@ async fn collect_item_outcomes(
         match res {
             Ok((_id, ItemOutcome::Ready { position, filename, path, encoder })) => {
                 match encoder {
+                    EncoderKind::Direct => summary.used_direct = true,
                     EncoderKind::Nvenc => summary.used_nvenc = true,
                     EncoderKind::CpuFallback => summary.used_cpu_fallback = true,
                     EncoderKind::Cpu => summary.used_cpu = true,
@@ -499,12 +504,20 @@ async fn finalize_job_output(
         "cpu_fallback".to_owned()
     } else if summary.used_nvenc && summary.used_cpu {
         "nvenc+cpu".to_owned()
+    } else if (summary.used_direct || summary.used_stream_copy)
+        && (summary.used_nvenc || summary.used_cpu)
+    {
+        "mixed".to_owned()
     } else if summary.used_stream_copy && summary.used_cpu && job.audio_only {
         "stream_copy+cpu".to_owned()
     } else if summary.used_nvenc {
         "nvenc".to_owned()
     } else if summary.used_cpu {
         "cpu".to_owned()
+    } else if summary.used_direct && summary.used_stream_copy {
+        "direct+remux".to_owned()
+    } else if summary.used_direct {
+        "direct".to_owned()
     } else {
         "stream_copy".to_owned()
     });
@@ -669,8 +682,8 @@ async fn process_single_item(
         job.items[idx].download_progress = Some(0.0);
     });
 
-    let dl_res = if audio_only {
-        download_audio(
+    let (source_path, muxed_by_ytdlp) = if audio_only {
+        match download_audio(
             &state.config.ytdlp_bin,
             &state.config.ffmpeg_bin,
             &state.config.cache_dir(),
@@ -686,14 +699,29 @@ async fn process_single_item(
             },
         )
         .await
+        {
+            Ok(p) => (p, false),
+            Err(e) if e == "Cancelled" => {
+                drop(dl_permit);
+                let _ = tokio::fs::remove_dir_all(&item_work).await;
+                cancel_shared_item(&state, &shared, idx);
+                return ItemOutcome::Cancelled;
+            }
+            Err(err) => {
+                drop(dl_permit);
+                let _ = tokio::fs::remove_dir_all(&item_work).await;
+                fail_shared_item(&state, &shared, idx, err);
+                return ItemOutcome::Failed { encoder: None };
+            }
+        }
     } else {
-        download_video(
+        match download_video(
             &state.config.ytdlp_bin,
             &state.config.ffmpeg_bin,
             &state.config.cache_dir(),
             &src_url,
             &item_work,
-            quality.max_height(),
+            quality.height_cap(),
             state.config.max_source_filesize_bytes,
             item_timeout,
             &cancel,
@@ -704,29 +732,36 @@ async fn process_single_item(
             },
         )
         .await
+        {
+            Ok(media) => (media.path, media.muxed_by_ytdlp),
+            Err(e) if e == "Cancelled" => {
+                drop(dl_permit);
+                let _ = tokio::fs::remove_dir_all(&item_work).await;
+                cancel_shared_item(&state, &shared, idx);
+                return ItemOutcome::Cancelled;
+            }
+            Err(err) => {
+                drop(dl_permit);
+                let _ = tokio::fs::remove_dir_all(&item_work).await;
+                fail_shared_item(&state, &shared, idx, err);
+                return ItemOutcome::Failed { encoder: None };
+            }
+        }
     };
 
-    // Immediately release the download slot BEFORE probing/encoding!
+    // Immediately release the download slot BEFORE probing/remuxing/encoding!
     drop(dl_permit);
-
-    let source_path = match dl_res {
-        Ok(p) => p,
-        Err(e) if e == "Cancelled" => {
-            let _ = tokio::fs::remove_dir_all(&item_work).await;
-            cancel_shared_item(&state, &shared, idx);
-            return ItemOutcome::Cancelled;
-        }
-        Err(err) => {
-            let _ = tokio::fs::remove_dir_all(&item_work).await;
-            fail_shared_item(&state, &shared, idx, err);
-            return ItemOutcome::Failed { encoder: None };
-        }
-    };
 
     shared.update_and_publish(&state, true, |job| {
         job.items[idx].download_progress = Some(100.0);
-        job.items[idx].status = ItemStatus::Compressing;
-        job.items[idx].compress_progress = Some(0.0);
+        job.items[idx].status = if audio_only {
+            ItemStatus::Compressing
+        } else {
+            ItemStatus::Verifying
+        };
+        if audio_only {
+            job.items[idx].compress_progress = Some(0.0);
+        }
     });
 
     let info = {
@@ -840,6 +875,55 @@ async fn process_single_item(
 
     let out_filename = video_out_filename.unwrap_or_else(|| format!("video-{position}.mp4"));
     let final_mp4 = out_dir.join(&out_filename);
+
+    // Path A: Direct delivery of already-compatible MP4 without invoking FFmpeg in tydl-server.
+    if can_direct_deliver_mp4(&source_path, &info, quality, max_size_mb) {
+        if let Err(e) = tokio::fs::rename(&source_path, &final_mp4).await {
+            tracing::error!(error = %e, "failed moving direct MP4 into output dir");
+            let _ = tokio::fs::remove_dir_all(&item_work).await;
+            fail_shared_item(
+                &state,
+                &shared,
+                idx,
+                "Unable to finalize downloaded MP4 file.".to_owned(),
+            );
+            return ItemOutcome::Failed { encoder: None };
+        }
+        let _ = tokio::fs::remove_dir_all(&item_work).await;
+        let actual_size = tokio::fs::metadata(&final_mp4)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(info.file_size_bytes);
+        let encoder_used = if muxed_by_ytdlp {
+            EncoderKind::StreamCopy
+        } else {
+            EncoderKind::Direct
+        };
+        tracing::info!(
+            position,
+            path = if muxed_by_ytdlp { "ytdlp_mux_mp4" } else { "direct_zero_ffmpeg" },
+            size_bytes = actual_size,
+            "delivered original-quality MP4 without transcoding"
+        );
+        shared.update_and_publish(&state, true, |job| {
+            job.items[idx].status = ItemStatus::Ready;
+            job.items[idx].compress_progress = None;
+            job.items[idx].encoder_used = Some(encoder_used);
+            job.items[idx].audio_strategy = Some(AudioStrategy::Copy);
+            job.items[idx].audio_bitrate_kbps = info
+                .audio_bitrate_bps
+                .and_then(|b| u32::try_from(b / 1000).ok());
+            job.items[idx].output_size_bytes = Some(actual_size);
+            job.completed_items += 1;
+        });
+        return ItemOutcome::Ready {
+            position,
+            filename: out_filename,
+            path: final_mp4,
+            encoder: encoder_used,
+        };
+    }
+
     let req = TranscodeRequest {
         ffmpeg_bin: &state.config.ffmpeg_bin,
         input: &source_path,
@@ -852,11 +936,26 @@ async fn process_single_item(
         timeout: item_timeout,
     };
 
-    let enc_res = transcode_to_mp4(&req, &state.scheduler, &cancel, |pct| {
-        shared.update_and_publish(&state, pct >= 99.9, |job| {
-            job.items[idx].compress_progress = Some(pct);
-        });
-    })
+    let enc_res = transcode_to_mp4(
+        &req,
+        &state.scheduler,
+        &cancel,
+        |kind| {
+            shared.update_and_publish(&state, true, |job| {
+                job.items[idx].status = if kind == EncoderKind::StreamCopy {
+                    ItemStatus::Remuxing
+                } else {
+                    ItemStatus::Compressing
+                };
+                job.items[idx].compress_progress = Some(0.0);
+            });
+        },
+        |pct| {
+            shared.update_and_publish(&state, pct >= 99.9, |job| {
+                job.items[idx].compress_progress = Some(pct);
+            });
+        },
+    )
     .await;
 
     let _ = tokio::fs::remove_dir_all(&item_work).await;
@@ -1073,6 +1172,7 @@ fn cancel_incomplete_items(job: &mut JobRecord) {
             item.status,
             ItemStatus::Pending
                 | ItemStatus::Downloading
+                | ItemStatus::Remuxing
                 | ItemStatus::Compressing
                 | ItemStatus::Verifying
         ) {
@@ -1089,6 +1189,8 @@ fn recompute_job_summary(job: &mut JobRecord) {
     }
 
     let mut active_dl = 0usize;
+    let mut active_verify = 0usize;
+    let mut active_remux = 0usize;
     let mut active_enc = 0usize;
     let mut first_active_title: Option<String> = None;
     let mut sum = 0.0f32;
@@ -1103,19 +1205,33 @@ fn recompute_job_summary(job: &mut JobRecord) {
                 }
                 item.download_progress.unwrap_or(0.0) / 100.0 * 0.55
             }
-            ItemStatus::Compressing | ItemStatus::Verifying => {
+            ItemStatus::Verifying => {
+                active_verify += 1;
+                if first_active_title.is_none() {
+                    first_active_title = Some(item.title.clone());
+                }
+                0.56
+            }
+            ItemStatus::Remuxing => {
+                active_remux += 1;
+                if first_active_title.is_none() {
+                    first_active_title = Some(item.title.clone());
+                }
+                0.60 + (item.compress_progress.unwrap_or(0.0) / 100.0 * 0.35)
+            }
+            ItemStatus::Compressing => {
                 active_enc += 1;
                 if first_active_title.is_none() {
                     first_active_title = Some(item.title.clone());
                 }
-                0.55 + (item.compress_progress.unwrap_or(0.0) / 100.0 * 0.45)
+                0.58 + (item.compress_progress.unwrap_or(0.0) / 100.0 * 0.40)
             }
             ItemStatus::Pending => 0.0,
         };
         sum += frac;
     }
 
-    let total_active = active_dl + active_enc;
+    let total_active = active_dl + active_verify + active_remux + active_enc;
     job.active_items = total_active;
     job.overall_progress = Some(((sum / (job.items.len() as f32)) * 100.0).clamp(0.0, 100.0));
 
@@ -1123,6 +1239,8 @@ fn recompute_job_summary(job: &mut JobRecord) {
         job.stage = JobStage::Downloading;
     } else if active_enc > 0 {
         job.stage = JobStage::Compressing;
+    } else if active_remux > 0 {
+        job.stage = JobStage::Remuxing;
     }
 
     job.current_title = if total_active > 1 {

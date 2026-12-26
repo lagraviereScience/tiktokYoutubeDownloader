@@ -156,7 +156,7 @@ pub fn compute_size_budget(
             "Audio bitrate lowered to {} kbps to fit strictly within {max_size_mb:.2} MB.",
             audio_bps / 1000
         ))
-    } else if max_height_hint < quality.max_height() {
+    } else if quality != QualityPreset::Original && max_height_hint < quality.max_height() {
         Some(format!(
             "Resolution capped at {max_height_hint}p to preserve audio quality within {max_size_mb:.2} MB."
         ))
@@ -182,7 +182,11 @@ pub fn compute_size_budget(
 #[must_use]
 pub fn select_height_for_bitrate(video_bps: u64, quality: QualityPreset) -> u32 {
     let preset_cap = quality.max_height();
-    let bitrate_cap = if video_bps >= 2_400_000 {
+    let bitrate_cap = if video_bps >= 12_000_000 {
+        2160
+    } else if video_bps >= 6_000_000 {
+        1440
+    } else if video_bps >= 2_400_000 {
         1080
     } else if video_bps >= 900_000 {
         720
@@ -259,5 +263,13 @@ mod tests {
         assert_eq!(video_b.hard_limit_bytes, 5_000_000);
         // A longer clip gets a lower video bitrate while keeping the full 5 MB cap for itself.
         assert!(video_b.video_bps < video_a.video_bps);
+    }
+
+    #[test]
+    fn original_preset_allows_high_res_and_avoids_spurious_cap_warning() {
+        let b = compute_size_budget(100.0, 60.0, QualityPreset::Original, Some(192_000), 0.94);
+        assert!(b.feasible);
+        assert!(b.max_height_hint >= 1440);
+        assert!(b.warning.is_none());
     }
 }

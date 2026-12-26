@@ -41,7 +41,7 @@
   let hasExplicitMode = $state(initialStoredMode !== null);
   let colorTheme = $state<ColorThemeId>(loadStoredColorTheme());
   let rawInput = $state('');
-  let quality = $state<QualityPreset>('normal');
+  let quality = $state<QualityPreset>('original');
   let maxSizeRaw = $state('');
   let audioOnly = $state(false);
   let wasmReady = $state(false);
@@ -96,6 +96,7 @@
         activeJob.stage === 'resolving_urls' ||
         activeJob.stage === 'extracting_playlists' ||
         activeJob.stage === 'downloading' ||
+        activeJob.stage === 'remuxing' ||
         activeJob.stage === 'compressing' ||
         activeJob.stage === 'packaging_zip')
   );
@@ -282,8 +283,8 @@
       return;
     }
 
-    // Basic mode uses default video quality and no size cap; shared audioOnly applies in both modes.
-    const submitQuality: QualityPreset = mode === 'basic' ? 'normal' : quality;
+    // Basic mode uses original quality and no size cap; shared audioOnly applies in both modes.
+    const submitQuality: QualityPreset = mode === 'basic' ? 'original' : quality;
     const submitMaxSize: number | null =
       mode === 'basic' || audioOnly ? null : maxSizeValidation.value;
 
@@ -386,8 +387,8 @@
             {#if audioOnly}
               Paste videos or full YouTube playlists to extract the best available audio track without video (M4A, MP3, Opus, OGG, or FLAC).
             {:else}
-              Paste videos or full YouTube playlists. Every output becomes a fast-start MP4 with
-              audio prioritized, optional strict per-video size caps, and automatic browser delivery.
+              Paste videos or full YouTube playlists. Original picks the best compatible MP4 with no
+              re-encoding; remuxing or transcoding runs only when needed or requested.
             {/if}
           </p>
         </div>

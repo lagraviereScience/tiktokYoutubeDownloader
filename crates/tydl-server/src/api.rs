@@ -591,6 +591,7 @@ mod tests {
             serde_json::from_str(r#"{"input":"https://www.youtube.com/watch?v=jNQXAC9IVRw"}"#)
                 .unwrap();
         assert!(omitted.download_entire_playlist);
+        assert_eq!(omitted.quality, QualityPreset::Original);
 
         let explicit_false: CreateJobRequest = serde_json::from_str(
             r#"{"input":"https://www.youtube.com/watch?v=jNQXAC9IVRw","download_entire_playlist":false}"#,

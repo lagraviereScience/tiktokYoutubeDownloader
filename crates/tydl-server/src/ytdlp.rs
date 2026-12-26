@@ -256,8 +256,19 @@ pub async fn resolve_url(
     ))
 }
 
+/// Result returned by [`download_video`] indicating the downloaded file and whether
+/// `yt-dlp` invoked FFmpeg internally to merge separate video/audio streams.
+#[derive(Debug, Clone)]
+pub struct DownloadedMedia {
+    pub path: PathBuf,
+    pub muxed_by_ytdlp: bool,
+}
+
 /// Download a single video to `work_dir` using `yt-dlp`, invoking `on_progress(percent)`
 /// whenever yt-dlp emits a reliable percentage.
+///
+/// When `max_height` is `None` (`QualityPreset::Original`), prefers native H.264 + AAC MP4
+/// streams at the highest available resolution so FFmpeg transcoding is avoided.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_video<F>(
     ytdlp_bin: &str,
@@ -265,21 +276,51 @@ pub async fn download_video<F>(
     cache_dir: &Path,
     url: &str,
     work_dir: &Path,
-    max_height: u32,
+    max_height: Option<u32>,
     max_filesize_bytes: u64,
     timeout: Duration,
     cancel: &CancellationToken,
     on_progress: F,
-) -> Result<PathBuf, String>
+) -> Result<DownloadedMedia, String>
 where
     F: FnMut(f32) + Send,
 {
-    let format_candidates = [
-        format!("bv*[height<={max_height}]+ba/b[height<={max_height}]/b"),
-        format!(
-            "bv*[protocol^=m3u8][height<={max_height}]+ba[protocol^=m3u8]/bv*[protocol^=m3u8]+ba[protocol^=m3u8]/b[protocol^=m3u8]"
+    let (format_candidates, sort_spec) = match max_height {
+        None => (
+            vec![
+                (
+                    "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc1][acodec^=mp4a]/bv*[vcodec^=avc1]+ba[acodec^=mp4a]".to_owned(),
+                    "mp4",
+                ),
+                (
+                    "bv*+ba/b".to_owned(),
+                    "mkv",
+                ),
+                (
+                    "bv*[protocol^=m3u8][vcodec^=avc1]+ba[protocol^=m3u8]/bv*[protocol^=m3u8]+ba[protocol^=m3u8]/b[protocol^=m3u8]".to_owned(),
+                    "mkv",
+                ),
+            ],
+            "vcodec:h264,acodec:aac,ext:mp4:m4a,res".to_owned(),
         ),
-    ];
+        Some(h) => (
+            vec![
+                (
+                    format!("bv*[ext=mp4][vcodec^=avc1][height<={h}]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc1][acodec^=mp4a][height<={h}]"),
+                    "mp4",
+                ),
+                (
+                    format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
+                    "mkv",
+                ),
+                (
+                    format!("bv*[protocol^=m3u8][height<={h}]+ba[protocol^=m3u8]/bv*[protocol^=m3u8]+ba[protocol^=m3u8]/b[protocol^=m3u8]"),
+                    "mkv",
+                ),
+            ],
+            format!("vcodec:h264,acodec:aac,ext:mp4:m4a,res:{h}"),
+        ),
+    };
     download_with_candidates(
         ytdlp_bin,
         ffmpeg_bin,
@@ -287,7 +328,7 @@ where
         url,
         work_dir,
         &format_candidates,
-        true,
+        Some(&sort_spec),
         max_filesize_bytes,
         timeout,
         cancel,
@@ -317,8 +358,8 @@ where
     // Trailing `/b` handles platforms such as TikTok that sometimes publish only muxed video+audio streams;
     // FFmpeg then strips the video track with `-vn -c:a copy`.
     let format_candidates = [
-        "ba[ext=m4a]/ba[acodec^=mp4a]/ba[ext=mp3]/ba[ext=opus]/ba/b".to_owned(),
-        "ba[protocol^=m3u8]/b[protocol^=m3u8]".to_owned(),
+        ("ba[ext=m4a]/ba[acodec^=mp4a]/ba[ext=mp3]/ba[ext=opus]/ba/b".to_owned(), ""),
+        ("ba[protocol^=m3u8]/b[protocol^=m3u8]".to_owned(), ""),
     ];
     download_with_candidates(
         ytdlp_bin,
@@ -327,13 +368,14 @@ where
         url,
         work_dir,
         &format_candidates,
-        false,
+        None,
         max_filesize_bytes,
         timeout,
         cancel,
         on_progress,
     )
     .await
+    .map(|d| d.path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -343,13 +385,13 @@ async fn download_with_candidates<F>(
     cache_dir: &Path,
     url: &str,
     work_dir: &Path,
-    format_candidates: &[String],
-    merge_mkv: bool,
+    format_candidates: &[(String, &str)],
+    sort_spec: Option<&str>,
     max_filesize_bytes: u64,
     timeout: Duration,
     cancel: &CancellationToken,
     mut on_progress: F,
-) -> Result<PathBuf, String>
+) -> Result<DownloadedMedia, String>
 where
     F: FnMut(f32) + Send,
 {
@@ -363,7 +405,7 @@ where
 
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_err = "Failed to download media from source platform.".to_owned();
-    for (attempt, format_selector) in format_candidates.iter().enumerate() {
+    for (attempt, (format_selector, merge_format)) in format_candidates.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err("Cancelled".to_owned());
         }
@@ -372,7 +414,7 @@ where
             return Err("Download timed out.".to_owned());
         }
         if attempt > 0 {
-            tracing::info!("direct HTTPS download returned HTTP 403; retrying with HLS (m3u8) fallback");
+            tracing::info!(attempt, merge_format = *merge_format, "retrying yt-dlp download with fallback selector");
             cleanup_source_files(work_dir).await;
         }
         match run_ytdlp_download_attempt(
@@ -382,7 +424,8 @@ where
             url,
             work_dir,
             format_selector,
-            merge_mkv,
+            sort_spec,
+            (!merge_format.is_empty()).then_some(*merge_format),
             max_filesize_bytes,
             remaining,
             cancel,
@@ -390,9 +433,9 @@ where
         )
         .await
         {
-            Ok(path) => return Ok(path),
+            Ok(media) => return Ok(media),
             Err(DownloadAttemptError::Fatal(msg)) => return Err(msg),
-            Err(DownloadAttemptError::Retryable403(msg)) => {
+            Err(DownloadAttemptError::Retryable(msg)) => {
                 last_err = msg;
                 continue;
             }
@@ -403,7 +446,7 @@ where
 }
 
 enum DownloadAttemptError {
-    Retryable403(String),
+    Retryable(String),
     Fatal(String),
 }
 
@@ -415,12 +458,13 @@ async fn run_ytdlp_download_attempt<F>(
     url: &str,
     work_dir: &Path,
     format_selector: &str,
-    merge_mkv: bool,
+    sort_spec: Option<&str>,
+    merge_format: Option<&str>,
     max_filesize_bytes: u64,
     timeout: Duration,
     cancel: &CancellationToken,
     on_progress: &mut F,
-) -> Result<PathBuf, DownloadAttemptError>
+) -> Result<DownloadedMedia, DownloadAttemptError>
 where
     F: FnMut(f32) + Send,
 {
@@ -456,8 +500,13 @@ where
         "--max-filesize",
         &max_filesize_arg,
     ]);
-    if merge_mkv {
-        cmd.args(["--merge-output-format", "mkv"]);
+    if let Some(sort) = sort_spec {
+        cmd.args(["-S", sort]);
+    }
+    if let Some(fmt) = merge_format {
+        // Prefer MP4 for guaranteed H.264 + AAC selectors; use MKV for fallback codecs
+        // so incompatible streams never fail merging before tydl-server transcodes them.
+        cmd.args(["--merge-output-format", fmt]);
     }
     cmd.args(["-f", format_selector, "-o"]);
     cmd.arg(&output_template);
@@ -499,9 +548,9 @@ where
     tokio::pin!(deadline);
 
     let mut stdout_open = true;
+    let mut muxed_by_ytdlp = false;
     let status = loop {
         if stdout_open {
-            line_buf.clear();
             tokio::select! {
                 _ = cancel.cancelled() => {
                     terminate_child(&mut child).await;
@@ -519,7 +568,9 @@ where
                     }
                     Ok(_) => {
                         let line = String::from_utf8_lossy(&line_buf);
-                        if let Some(pct) = parse_ytdlp_percent(&line) {
+                        if is_ytdlp_ffmpeg_line(&line) {
+                            muxed_by_ytdlp = true;
+                        } else if let Some(pct) = parse_ytdlp_percent(&line) {
                             on_progress(pct);
                         }
                     }
@@ -552,14 +603,22 @@ where
         let lower = stderr_text.to_lowercase();
         let friendly = friendly_ytdlp_error(stderr_text.as_bytes());
         tracing::warn!(exit = ?status.code(), reason = %friendly, "yt-dlp download failed");
-        if lower.contains("http error 403") || lower.contains("403 forbidden") {
-            return Err(DownloadAttemptError::Retryable403(friendly));
+        if lower.contains("http error 403")
+            || lower.contains("403 forbidden")
+            || lower.contains("requested format is not available")
+            || lower.contains("postprocessing")
+        {
+            return Err(DownloadAttemptError::Retryable(friendly));
         }
         return Err(DownloadAttemptError::Fatal(friendly));
     }
 
-    find_downloaded_source(work_dir).await.ok_or_else(|| {
+    let path = find_downloaded_source(work_dir).await.ok_or_else(|| {
         DownloadAttemptError::Fatal("Download completed but no valid media file was produced.".to_owned())
+    })?;
+    Ok(DownloadedMedia {
+        path,
+        muxed_by_ytdlp,
     })
 }
 
@@ -616,6 +675,16 @@ pub async fn terminate_child(child: &mut tokio::process::Child) {
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+fn is_ytdlp_ffmpeg_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("[Merger]")
+        || trimmed.starts_with("[FixupM3u8]")
+        || trimmed.starts_with("[FixupM4a]")
+        || trimmed.starts_with("[FixupDuplicateMoov]")
+        || trimmed.starts_with("[FixupStretchedPcr]")
+        || trimmed.starts_with("[ffmpeg]")
 }
 
 fn parse_ytdlp_percent(line: &str) -> Option<f32> {
@@ -735,4 +804,21 @@ fn friendly_ytdlp_error(stderr: &[u8]) -> String {
             .to_owned();
     }
     "Failed to download video from source platform.".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_ytdlp_ffmpeg_postprocessing_prefixes() {
+        assert!(is_ytdlp_ffmpeg_line("[Merger] Merging formats into \"source.mp4\""));
+        assert!(is_ytdlp_ffmpeg_line("  [FixupM3u8] Fixing MPEG-TS in MP4 container"));
+        assert!(is_ytdlp_ffmpeg_line("[FixupM4a] Correcting container"));
+        assert!(is_ytdlp_ffmpeg_line("[FixupDuplicateMoov] Fixing moov"));
+        assert!(is_ytdlp_ffmpeg_line("[ffmpeg] Destination: source.mp4"));
+        assert!(!is_ytdlp_ffmpeg_line("TYDL_PCT: 45.2%"));
+        assert!(!is_ytdlp_ffmpeg_line("[download] 100% of 3.2MiB"));
+        assert!(!is_ytdlp_ffmpeg_line("Title mentioning [Merger] in prose"));
+    }
 }

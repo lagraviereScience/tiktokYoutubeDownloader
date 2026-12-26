@@ -1,7 +1,17 @@
 export type Platform = 'youtube' | 'tiktok';
 export type LinkKind = 'video' | 'playlist';
-export type QualityPreset = 'small' | 'normal' | 'high';
-export type EncoderKind = 'nvenc' | 'cpu' | 'cpu_fallback' | 'stream_copy';
+export type QualityPreset = 'original' | 'small' | 'normal' | 'high';
+export type EncoderKind = 'direct' | 'stream_copy' | 'nvenc' | 'cpu' | 'cpu_fallback';
+export type EncoderMode =
+  | 'direct'
+  | 'direct+remux'
+  | 'mixed'
+  | 'stream_copy'
+  | 'stream_copy+cpu'
+  | 'nvenc'
+  | 'nvenc+cpu'
+  | 'cpu'
+  | 'cpu_fallback';
 export type AudioStrategy = 'copy' | 'transcode_aac';
 
 export type JobStage =
@@ -9,6 +19,7 @@ export type JobStage =
   | 'resolving_urls'
   | 'extracting_playlists'
   | 'downloading'
+  | 'remuxing'
   | 'compressing'
   | 'packaging_zip'
   | 'ready'
@@ -21,6 +32,7 @@ export type JobStage =
 export type ItemStatus =
   | 'pending'
   | 'downloading'
+  | 'remuxing'
   | 'compressing'
   | 'verifying'
   | 'ready'
@@ -94,7 +106,7 @@ export interface JobRecord {
   active_items: number;
   current_title: string | null;
   overall_progress: number | null;
-  encoder_mode: string | null;
+  encoder_mode: EncoderMode | null;
   output_filename: string | null;
   output_kind: 'mp4' | 'audio' | 'zip' | null;
   output_size_bytes: number | null;

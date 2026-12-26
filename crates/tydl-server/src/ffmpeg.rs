@@ -588,31 +588,70 @@ pub async fn probe_media(
     })
 }
 
+/// Return `true` when the downloaded file is already a broadly compatible MP4
+/// (`h264` `yuv420p` + optional `aac`) that meets the user's requested quality
+/// and size constraints, so it can be delivered directly without invoking FFmpeg.
+#[must_use]
+pub fn can_direct_deliver_mp4(
+    input: &Path,
+    info: &MediaInfo,
+    quality: QualityPreset,
+    max_size_mb: Option<f64>,
+) -> bool {
+    let is_mp4_ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    if !is_mp4_ext || info.file_size_bytes == 0 {
+        return false;
+    }
+    let is_h264_yuv420 = info.video_codec.as_deref() == Some("h264")
+        && info.pix_fmt.as_deref() == Some("yuv420p");
+    let is_aac_or_silent = !info.has_audio || info.audio_codec.as_deref() == Some("aac");
+    let fits_height = quality
+        .height_cap()
+        .is_none_or(|cap| info.height.is_none_or(|h| h <= cap));
+    let fits_size = max_size_mb
+        .map(mb_to_bytes)
+        .is_none_or(|limit| info.file_size_bytes <= limit);
+    is_h264_yuv420 && is_aac_or_silent && fits_height && fits_size
+}
+
 /// Convert and compress input into a broadly compatible fast-start MP4.
 ///
 /// Stream-copy remuxes run without consuming a GPU/CPU encoding slot.
 /// Transcodes acquire permits via [`Scheduler`] and always release a failed GPU
 /// permit before requesting a CPU fallback slot.
-pub async fn transcode_to_mp4<F>(
+pub async fn transcode_to_mp4<F, S>(
     req: &TranscodeRequest<'_>,
     scheduler: &Scheduler,
     cancel: &CancellationToken,
+    mut on_stage: S,
     mut on_progress: F,
 ) -> Result<EncodeResult, String>
 where
     F: FnMut(f32) + Send,
+    S: FnMut(EncoderKind) + Send,
 {
     let is_h264_yuv420 = req.info.video_codec.as_deref() == Some("h264")
         && req.info.pix_fmt.as_deref() == Some("yuv420p");
     let is_aac = req.info.audio_codec.as_deref() == Some("aac");
     let hard_limit = req.max_size_mb.map(mb_to_bytes);
-    let fits_height = req.info.height.is_none_or(|h| h <= req.quality.max_height());
+    let fits_height = req
+        .quality
+        .height_cap()
+        .is_none_or(|cap| req.info.height.is_none_or(|h| h <= cap));
     let fits_size = hard_limit.is_none_or(|limit| req.info.file_size_bytes <= limit);
 
-    // Fast path: stream-copy compatible H.264 yuv420p + AAC directly into fast-start MP4.
+    // Fast path B: stream-copy compatible H.264 yuv420p + AAC directly into fast-start MP4.
     if is_h264_yuv420 && (!req.info.has_audio || is_aac) && fits_size && fits_height {
-        let _io_permit = scheduler.acquire_media_io(cancel).await?;
-        match remux_faststart(req.ffmpeg_bin, req.input, req.output, req.timeout, cancel).await {
+        on_stage(EncoderKind::StreamCopy);
+        let io_permit = tokio::time::timeout(req.timeout, scheduler.acquire_media_io(cancel))
+            .await
+            .map_err(|_| "Video remux timed out.".to_owned())??;
+        let remux_res = remux_faststart(req.ffmpeg_bin, req.input, req.output, req.timeout, cancel).await;
+        drop(io_permit);
+        match remux_res {
             Ok(()) => {
                 let actual = file_len(req.output).await;
                 if actual > 0 && hard_limit.is_none_or(|limit| actual <= limit) {
@@ -621,7 +660,10 @@ where
                         output_size_bytes: actual,
                         encoder_used: EncoderKind::StreamCopy,
                         audio_strategy: AudioStrategy::Copy,
-                        audio_bitrate_kbps: req.info.audio_bitrate_bps.map(|b| (b / 1000) as u32),
+                        audio_bitrate_kbps: req
+                            .info
+                            .audio_bitrate_bps
+                            .and_then(|b| u32::try_from(b / 1000).ok()),
                         warning: None,
                     });
                 }
@@ -634,12 +676,21 @@ where
         }
     }
 
+    on_stage(if req.nvenc_available {
+        EncoderKind::Nvenc
+    } else {
+        EncoderKind::Cpu
+    });
+
     if let Some(limit_mb) = req.max_size_mb {
         return transcode_size_constrained(req, scheduler, limit_mb, cancel, &mut on_progress)
             .await;
     }
 
-    let target_height = target_scale_height(req.info.height, req.quality.max_height());
+    let target_height = req
+        .quality
+        .height_cap()
+        .and_then(|cap| target_scale_height(req.info.height, cap));
     let (audio_strategy, audio_bps) = choose_unconstrained_audio(req.info, req.quality);
     let encoder = encode_unconstrained_with_fallback(
         req,
@@ -1049,7 +1100,7 @@ async fn remux_faststart(
     .arg(output)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::piped())
+    .stderr(Stdio::null())
     .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|_| "Remux failed.".to_owned())?;
@@ -1351,5 +1402,29 @@ mod tests {
         assert_eq!(choose_audio_fallback_bps(Some(192_000), QualityPreset::Small), 128_000);
         assert_eq!(choose_audio_fallback_bps(Some(192_000), QualityPreset::High), 224_000);
         assert_eq!(choose_audio_fallback_bps(None, QualityPreset::Normal), 192_000);
+    }
+
+    #[test]
+    fn direct_delivery_accepts_compatible_mp4_and_rejects_incompatible_or_capped() {
+        let info = MediaInfo {
+            duration_seconds: 30.0,
+            height: Some(1080),
+            video_codec: Some("h264".to_owned()),
+            pix_fmt: Some("yuv420p".to_owned()),
+            audio_codec: Some("aac".to_owned()),
+            audio_bitrate_bps: Some(128_000),
+            has_audio: true,
+            file_size_bytes: 8_000_000,
+        };
+        assert!(can_direct_deliver_mp4(Path::new("source.mp4"), &info, QualityPreset::Original, None));
+        assert!(!can_direct_deliver_mp4(Path::new("source.mkv"), &info, QualityPreset::Original, None));
+        assert!(!can_direct_deliver_mp4(Path::new("source.mp4"), &info, QualityPreset::Normal, None));
+        assert!(!can_direct_deliver_mp4(Path::new("source.mp4"), &info, QualityPreset::Original, Some(5.0)));
+        assert!(can_direct_deliver_mp4(Path::new("source.mp4"), &info, QualityPreset::Original, Some(10.0)));
+        let vp9 = MediaInfo {
+            video_codec: Some("vp9".to_owned()),
+            ..info
+        };
+        assert!(!can_direct_deliver_mp4(Path::new("source.mp4"), &vp9, QualityPreset::Original, None));
     }
 }

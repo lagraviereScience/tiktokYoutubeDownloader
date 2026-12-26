@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { JobRecord, JobStage } from './types';
+  import type { EncoderKind, EncoderMode, JobRecord, JobStage } from './types';
   import { formatBytes } from './wasm';
   import {
     iconAlert,
@@ -35,11 +35,25 @@
     onManualDownload
   }: Props = $props();
 
+  const isOriginalJob = $derived(
+    !job.audio_only && job.quality === 'original' && job.max_size_mb === null
+  );
+
   const STAGE_STEPS: { key: JobStage[]; label: string }[] = $derived([
     { key: ['resolving_urls'], label: 'Resolve' },
     { key: ['extracting_playlists'], label: 'Playlist' },
     { key: ['downloading'], label: 'Download' },
-    { key: ['compressing'], label: job.audio_only ? 'Extract' : 'Compress' },
+    {
+      key: ['remuxing', 'compressing'],
+      label:
+        job.stage === 'compressing'
+          ? job.audio_only
+            ? 'Extract'
+            : 'Transcode'
+          : isOriginalJob
+            ? 'Remux'
+            : 'Process'
+    },
     { key: ['packaging_zip'], label: 'Package' },
     { key: ['ready', 'partial_failure'], label: 'Ready' },
     { key: ['delivering', 'completed'], label: 'Deliver' }
@@ -47,12 +61,15 @@
 
   const STAGE_LABEL: Record<JobStage, string> = $derived({
     queued: 'Queued for processing',
-    resolving_urls: 'Resolving URLs',
+    resolving_urls: 'Resolving source',
     extracting_playlists: 'Extracting playlist entries',
-    downloading: job.audio_only ? 'Downloading source media' : 'Downloading source videos',
+    downloading: isOriginalJob
+      ? 'Downloading original media'
+      : 'Downloading source media',
+    remuxing: 'Remuxing to MP4 (no re-encoding)',
     compressing: job.audio_only
       ? 'Extracting and preparing audio files'
-      : 'Compressing and converting to MP4',
+      : 'Transcoding video to MP4',
     packaging_zip: job.audio_only ? 'Preparing audio ZIP archive' : 'Preparing ZIP archive',
     ready: 'Ready to download',
     delivering: 'Delivering files to your browser',
@@ -74,6 +91,7 @@
       job.stage === 'resolving_urls' ||
       job.stage === 'extracting_playlists' ||
       job.stage === 'downloading' ||
+      job.stage === 'remuxing' ||
       job.stage === 'compressing' ||
       job.stage === 'packaging_zip'
   );
@@ -87,7 +105,13 @@
   );
 
   let isIndeterminate = $derived(
-    isActive && (job.overall_progress === null || job.stage === 'resolving_urls' || job.stage === 'extracting_playlists' || job.stage === 'packaging_zip' || job.stage === 'queued')
+    isActive &&
+      (job.overall_progress === null ||
+        job.stage === 'resolving_urls' ||
+        job.stage === 'extracting_playlists' ||
+        job.stage === 'remuxing' ||
+        job.stage === 'packaging_zip' ||
+        job.stage === 'queued')
   );
 
   let currentStepIndex = $derived.by(() => {
@@ -97,7 +121,7 @@
     return -1;
   });
 
-  function encoderLabel(mode: string | null): string {
+  function encoderLabel(mode: EncoderMode): string {
     if (job.audio_only) {
       switch (mode) {
         case 'stream_copy':
@@ -107,10 +131,16 @@
         case 'cpu':
           return 'CPU audio encode (AAC)';
         default:
-          return 'Pending';
+          return 'Mixed audio';
       }
     }
     switch (mode) {
+      case 'direct':
+        return 'Direct download (no FFmpeg)';
+      case 'direct+remux':
+        return 'Direct + remux (no re-encode)';
+      case 'mixed':
+        return 'Mixed (direct / remux / encode)';
       case 'nvenc':
         return 'NVENC GPU';
       case 'nvenc+cpu':
@@ -120,14 +150,16 @@
       case 'cpu':
         return 'CPU libx264';
       case 'stream_copy':
-        return 'Stream copy (no re-encode)';
-      default:
-        return 'Pending';
+        return 'Remuxed (no re-encode)';
+      case 'stream_copy+cpu':
+        return 'Remux + CPU';
     }
   }
 
-  function itemEncoderShort(enc: string | null): string {
+  function itemEncoderShort(enc: EncoderKind): string {
     switch (enc) {
+      case 'direct':
+        return 'Direct';
       case 'nvenc':
         return 'NVENC';
       case 'cpu_fallback':
@@ -135,14 +167,16 @@
       case 'cpu':
         return 'libx264';
       case 'stream_copy':
-        return 'Copy';
-      default:
-        return '';
+        return 'Remux';
     }
   }
 </script>
 
-<section class="job-sheet" aria-label="Download progress and results" aria-live="polite">
+<section class="job-sheet" aria-label="Download progress and results">
+  <span class="sr-only" aria-live="polite" aria-atomic="true">
+    {STAGE_LABEL[job.stage]}
+    {#if job.total_items > 0} — {job.completed_items} of {job.total_items} ready{/if}
+  </span>
   <div class="job-header">
     <div class="job-title-group">
       <div class="stage-heading-row">
@@ -310,19 +344,28 @@
               </span>
               <div class="item-text">
                 <p class="item-title">{item.title}</p>
-                {#if item.status === 'downloading' || item.status === 'compressing'}
-                  {@const pct = item.status === 'downloading' ? item.download_progress : item.compress_progress}
+                {#if item.status === 'downloading' || item.status === 'verifying' || item.status === 'remuxing' || item.status === 'compressing'}
+                  {@const pct = item.status === 'downloading' ? item.download_progress : item.status === 'verifying' ? null : item.compress_progress}
+                  {@const itemIndeterminate = item.status === 'verifying' || (item.status === 'remuxing' && (pct === null || pct <= 0)) || pct === null}
                   <div class="item-progress">
                     <div class="progress-track thin">
                       <div
                         class="progress-fill"
-                        class:is-indeterminate={pct === null}
+                        class:is-indeterminate={itemIndeterminate}
                         style={`width: ${Math.max(2, Math.round(pct ?? 0))}%`}
                       ></div>
                     </div>
                     <span class="item-pct mono">
-                      {item.status === 'downloading' ? 'DL' : job.audio_only ? 'AUD' : 'MP4'}
-                      {pct !== null ? ` ${Math.round(pct)}%` : ''}
+                      {item.status === 'downloading'
+                        ? 'DL'
+                        : item.status === 'verifying'
+                          ? 'CHK'
+                          : item.status === 'remuxing'
+                            ? 'RMX'
+                            : job.audio_only
+                              ? 'AUD'
+                              : 'ENC'}
+                      {!itemIndeterminate && pct !== null ? ` ${Math.round(pct)}%` : ''}
                     </span>
                   </div>
                 {/if}
@@ -342,7 +385,9 @@
                   <span class="meta-pill">{fileExtUpper(item.output_filename)}</span>
                 {/if}
                 {#if item.encoder_used && !job.audio_only}
-                  <span class="meta-pill">{itemEncoderShort(item.encoder_used)}</span>
+                  <span class="meta-pill" class:pill-warn-item={item.encoder_used === 'cpu_fallback'}>
+                    {itemEncoderShort(item.encoder_used)}
+                  </span>
                 {/if}
                 {#if item.audio_strategy}
                   <span class="meta-pill">
@@ -359,8 +404,12 @@
                 <span class="badge badge-muted">Cancelled</span>
               {:else if item.status === 'downloading'}
                 <span class="badge badge-accent">Downloading</span>
+              {:else if item.status === 'verifying'}
+                <span class="badge badge-accent">Verifying</span>
+              {:else if item.status === 'remuxing'}
+                <span class="badge badge-accent">Remuxing</span>
               {:else if item.status === 'compressing'}
-                <span class="badge badge-accent">{job.audio_only ? 'Extracting' : 'Compressing'}</span>
+                <span class="badge badge-accent">{job.audio_only ? 'Extracting' : 'Transcoding'}</span>
               {:else}
                 <span class="badge badge-muted">Pending</span>
               {/if}
@@ -799,6 +848,12 @@
     border: 1px solid var(--color-border);
     padding: 0.14rem 0.42rem;
     border-radius: var(--radius-chip);
+  }
+
+  .meta-pill.pill-warn-item {
+    color: var(--color-warning-text);
+    background: var(--color-warning-soft);
+    border-color: var(--color-warning-border);
   }
 
   @media (max-width: 640px) {

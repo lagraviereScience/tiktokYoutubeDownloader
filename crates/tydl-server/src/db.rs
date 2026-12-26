@@ -318,7 +318,7 @@ impl Database {
                         id: r.get(0)?,
                         token: r.get(1)?,
                         stage: str_to_enum(&stage_s, JobStage::Failed),
-                        quality: str_to_enum(&quality_s, QualityPreset::Normal),
+                        quality: str_to_enum(&quality_s, QualityPreset::Original),
                         max_size_mb: r.get(4)?,
                         audio_only: r.get::<_, i64>(5)? != 0,
                         total_items: r.get::<_, i64>(6)? as usize,
@@ -449,7 +449,7 @@ impl Database {
                      active_items = 0,
                      updated_at = ?1,
                      expires_at = ?2
-                 WHERE stage IN ('queued','resolving_urls','extracting_playlists','downloading','compressing','packaging_zip')",
+                 WHERE stage IN ('queued','resolving_urls','extracting_playlists','downloading','remuxing','compressing','packaging_zip')",
                 params![now.to_rfc3339(), expiry.to_rfc3339()],
             )
             .map_err(|e| format!("fail_interrupted_jobs failed: {e}"))?;

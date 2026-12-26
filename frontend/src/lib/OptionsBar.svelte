@@ -22,12 +22,33 @@
   }: Props = $props();
 
   const presets: { value: QualityPreset; label: string; detail: string; audioDetail: string }[] = [
+    { value: 'original', label: 'Original', detail: 'No convert', audioDetail: 'Best copy' },
     { value: 'small', label: 'Small', detail: '480p max', audioDetail: '128k AAC' },
     { value: 'normal', label: 'Normal', detail: '720p max', audioDetail: '192k AAC' },
     { value: 'high', label: 'High', detail: '1080p max', audioDetail: '256k AAC' }
   ];
 
   let maxSizeDisabled = $derived(disabled || audioOnly);
+  let radioButtons: (HTMLButtonElement | null)[] = [null, null, null, null];
+
+  function handleRadioKeydown(event: KeyboardEvent, index: number) {
+    if (disabled) return;
+    let nextIndex = -1;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (index + 1) % presets.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex = (index - 1 + presets.length) % presets.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = presets.length - 1;
+    }
+    if (nextIndex >= 0) {
+      event.preventDefault();
+      quality = presets[nextIndex].value;
+      radioButtons[nextIndex]?.focus();
+    }
+  }
 
   let budgetPreview = $derived.by(() => {
     if (audioOnly) return null;
@@ -49,16 +70,21 @@
 
   <div class="options-rail">
     <fieldset class="option-group" {disabled}>
-      <legend class="option-label">{audioOnly ? 'Preferred audio quality' : 'Video quality'}</legend>
-      <div class="segmented" role="radiogroup" aria-label={audioOnly ? 'Preferred audio quality' : 'Video quality'}>
-        {#each presets as p}
+      <legend id="tydl-quality-legend" class="option-label">
+        {audioOnly ? 'Preferred audio quality' : 'Video quality'}
+      </legend>
+      <div class="segmented" role="radiogroup" aria-labelledby="tydl-quality-legend">
+        {#each presets as p, idx (p.value)}
           <button
+            bind:this={radioButtons[idx]}
             type="button"
             role="radio"
             aria-checked={quality === p.value}
+            tabindex={quality === p.value ? 0 : -1}
             class="seg-btn"
             class:is-active={quality === p.value}
             onclick={() => (quality = p.value)}
+            onkeydown={(e) => handleRadioKeydown(e, idx)}
           >
             <span class="seg-title">{p.label}</span>
             <span class="seg-detail mono">{audioOnly ? p.audioDetail : p.detail}</span>
@@ -68,6 +94,8 @@
       <p class="option-note">
         {#if audioOnly}
           Original audio is kept when possible; this caps AAC bitrate only if conversion is needed.
+        {:else if quality === 'original'}
+          Best compatible MP4 (H.264, up to 1080p on YouTube). Remuxes or transcodes only if needed.
         {:else}
           Never upscaled beyond the source resolution.
         {/if}
@@ -108,7 +136,7 @@
         {:else if maxSizeError}
           {maxSizeError}
         {:else if budgetPreview && budgetPreview.feasible}
-          Per video (total/ZIP may be larger) · 1 min clip: audio <span class="mono">{Math.round(budgetPreview.audio_bps / 1000)}k</span>, video <span class="mono">{Math.round(budgetPreview.video_bps / 1000)}k</span>
+          {quality === 'original' ? 'Size cap applies only if a video exceeds it (per video)' : 'Per video (total/ZIP may be larger)'} · 1 min clip: audio <span class="mono">{Math.round(budgetPreview.audio_bps / 1000)}k</span>, video <span class="mono">{Math.round(budgetPreview.video_bps / 1000)}k</span>
         {:else if budgetPreview && !budgetPreview.feasible}
           {budgetPreview.infeasibility_reason}
         {:else}
@@ -128,7 +156,7 @@
 
   .options-rail {
     display: grid;
-    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
     gap: 1.25rem;
     align-items: start;
   }
@@ -152,6 +180,7 @@
     border: 0;
     padding: 0;
     margin: 0;
+    min-width: 0;
     display: flex;
     flex-direction: column;
   }
@@ -171,9 +200,10 @@
 
   .segmented {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     padding: 3px;
-    height: 52px;
+    min-height: 52px;
+    height: auto;
     border: 1px solid var(--color-border-strong);
     border-radius: var(--radius-control);
     background: var(--color-surface-secondary);
@@ -220,6 +250,11 @@
     font-size: 0.7rem;
     color: var(--color-text-subtle);
     line-height: 1.15;
+  }
+
+  .seg-btn:disabled {
+    color: var(--color-disabled-text);
+    cursor: not-allowed;
   }
 
   .seg-btn.is-active .seg-detail {
@@ -309,13 +344,20 @@
     color: var(--color-error);
   }
 
-  @media (max-width: 640px) {
+  @media (max-width: 760px) {
     .options-rail {
       grid-template-columns: 1fr;
       gap: 1rem;
     }
     .option-note {
       min-height: 2.8em;
+    }
+    .segmented {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      height: auto;
+    }
+    .seg-btn {
+      min-height: 44px;
     }
   }
 </style>

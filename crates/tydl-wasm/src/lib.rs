@@ -42,8 +42,9 @@ pub fn estimate_size_budget_json(max_size_mb: f64, duration_seconds: f64, qualit
     }
     let preset = match quality {
         "small" => QualityPreset::Small,
+        "normal" => QualityPreset::Normal,
         "high" => QualityPreset::High,
-        _ => QualityPreset::Normal,
+        _ => QualityPreset::Original,
     };
     let safe_dur = if duration_seconds.is_finite() {
         duration_seconds.max(1.0)

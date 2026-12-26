@@ -31,40 +31,59 @@ pub enum LinkKind {
 }
 
 /// User-selectable video quality presets.
+///
+/// `Original` (default) downloads compatible MP4 media directly without resizing
+/// or re-encoding, falling back to stream-copy remuxing when only the container
+/// differs and transcoding only when codecs are incompatible with MP4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QualityPreset {
-    Small,
     #[default]
+    Original,
+    Small,
     Normal,
     High,
 }
 
 impl QualityPreset {
+    /// Optional maximum vertical resolution cap (`None` preserves original resolution).
+    #[must_use]
+    pub const fn height_cap(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::Small => Some(480),
+            Self::Normal => Some(720),
+            Self::High => Some(1080),
+        }
+    }
+
     /// Maximum vertical resolution cap (never upscaled beyond source).
     #[must_use]
     pub const fn max_height(self) -> u32 {
         match self {
+            Self::Original => 4320,
             Self::Small => 480,
             Self::Normal => 720,
             Self::High => 1080,
         }
     }
 
-    /// Target CRF for software `libx264` when no hard file-size limit is active.
+    /// Target CRF for software `libx264` when transcoding is required.
     #[must_use]
     pub const fn x264_crf(self) -> u8 {
         match self {
+            Self::Original => 19,
             Self::Small => 28,
             Self::Normal => 23,
             Self::High => 19,
         }
     }
 
-    /// Target CQ for hardware `h264_nvenc` when no hard file-size limit is active.
+    /// Target CQ for hardware `h264_nvenc` when transcoding is required.
     #[must_use]
     pub const fn nvenc_cq(self) -> u8 {
         match self {
+            Self::Original => 21,
             Self::Small => 31,
             Self::Normal => 25,
             Self::High => 21,
@@ -75,6 +94,7 @@ impl QualityPreset {
     #[must_use]
     pub const fn target_audio_bps(self) -> u64 {
         match self {
+            Self::Original => 256_000,
             Self::Small => 128_000,
             Self::Normal => 192_000,
             Self::High => 256_000,
@@ -127,14 +147,15 @@ pub struct SizeBudget {
     pub infeasibility_reason: Option<String>,
 }
 
-/// Encoding engine actually used for an item.
+/// Encoding/processing path actually used for an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncoderKind {
+    Direct,
+    StreamCopy,
     Nvenc,
     Cpu,
     CpuFallback,
-    StreamCopy,
 }
 
 /// Audio processing strategy used for an item.
@@ -153,6 +174,7 @@ pub enum JobStage {
     ResolvingUrls,
     ExtractingPlaylists,
     Downloading,
+    Remuxing,
     Compressing,
     PackagingZip,
     Ready,
@@ -169,6 +191,7 @@ pub enum JobStage {
 pub enum ItemStatus {
     Pending,
     Downloading,
+    Remuxing,
     Compressing,
     Verifying,
     Ready,
