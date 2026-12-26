@@ -17,6 +17,7 @@
     sseConnected: boolean;
     remainingText: string;
     autoTriggered: boolean;
+    retentionMinutes?: number;
     onCancel: () => void;
     onReset: () => void;
     onManualDownload: () => void;
@@ -28,6 +29,7 @@
     sseConnected,
     remainingText,
     autoTriggered,
+    retentionMinutes = 60,
     onCancel,
     onReset,
     onManualDownload
@@ -90,6 +92,8 @@
     switch (mode) {
       case 'nvenc':
         return 'NVENC GPU';
+      case 'nvenc+cpu':
+        return 'NVENC GPU + CPU libx264';
       case 'cpu_fallback':
         return 'CPU libx264 (GPU fallback)';
       case 'cpu':
@@ -239,6 +243,7 @@
           href={downloadUrl}
           class="btn-primary dl-btn"
           download={job.output_filename ?? undefined}
+          rel="noopener"
           onclick={onManualDownload}
         >
           {@html iconDownload}
@@ -249,7 +254,7 @@
 
     <div class="retention-bar mono">
       <span>Retention: {remainingText}</span>
-      <span>Auto-extends by 60 min while downloading</span>
+      <span>Auto-extends by {retentionMinutes} min while downloading</span>
     </div>
   {/if}
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
   import LinkArea from './lib/LinkArea.svelte';
+  import ModeTabs, { type InterfaceMode } from './lib/ModeTabs.svelte';
   import OptionsBar from './lib/OptionsBar.svelte';
   import ProgressView from './lib/ProgressView.svelte';
   import {
@@ -19,10 +20,10 @@
   import { iconAlert, iconBrandMark, iconDownload, iconSpinner } from './lib/icons';
   import type { HealthInfo, JobRecord, QualityPreset } from './lib/types';
 
+  let mode = $state<InterfaceMode>('basic');
   let rawInput = $state('');
   let quality = $state<QualityPreset>('normal');
   let maxSizeRaw = $state('');
-  let downloadEntirePlaylist = $state(false);
   let wasmReady = $state(false);
   let health = $state<HealthInfo | null>(null);
 
@@ -41,7 +42,6 @@
   let heartbeatTimer: number | undefined;
 
   let parsed = $derived.by(() => {
-    // Re-evaluate cleanly once WASM finishes initializing or input changes.
     const _ready = wasmReady;
     void _ready;
     if (!rawInput.trim()) return emptyParsedInput();
@@ -66,8 +66,10 @@
         activeJob.stage === 'packaging_zip')
   );
 
+  let effectiveMaxSizeOk = $derived(mode === 'basic' ? true : maxSizeValidation.ok);
+
   let canSubmit = $derived(
-    !submitting && !isJobRunning && parsed.valid.length > 0 && maxSizeValidation.ok
+    !submitting && !isJobRunning && parsed.valid.length > 0 && effectiveMaxSizeOk
   );
 
   let downloadUrl = $derived(
@@ -84,27 +86,16 @@
     return `${mins}m ${String(secs).padStart(2, '0')}s left`;
   });
 
-  let hasEmbeddedPlaylist = $derived(
-    parsed.valid.some((l) => l.kind === 'video' && Boolean(l.playlist_id))
+  let hasAnyPlaylist = $derived(
+    parsed.youtube_playlist_count > 0 ||
+      parsed.valid.some((l) => l.kind === 'video' && Boolean(l.playlist_id))
   );
 
-  $effect(() => {
-    if (!hasEmbeddedPlaylist && downloadEntirePlaylist) {
-      downloadEntirePlaylist = false;
-    }
-  });
-
-  let wantsZip = $derived(
-    parsed.youtube_playlist_count > 0 || (downloadEntirePlaylist && hasEmbeddedPlaylist) || parsed.valid.length > 1
-  );
+  let wantsZip = $derived(hasAnyPlaylist || parsed.valid.length > 1);
 
   let submitLabel = $derived.by(() => {
     if (submitting) return 'Starting…';
     if (isJobRunning) return 'Processing…';
-    if (downloadEntirePlaylist && hasEmbeddedPlaylist) return 'Download Playlist (ZIP)';
-    if (parsed.youtube_playlist_count > 0) return 'Download Playlist (ZIP)';
-    if (parsed.valid.length === 1) return 'Download Now · 1 link';
-    if (parsed.valid.length > 1) return `Download Now · ${parsed.valid.length} links`;
     return 'Download Now';
   });
 
@@ -119,7 +110,6 @@
       nowMs = Date.now();
     }, 1000);
 
-    // Restore an active or ready job across page refreshes / temporary disconnects.
     const stored = loadActiveJob();
     if (stored) {
       try {
@@ -174,10 +164,13 @@
       }
     );
 
-    // Heartbeat keeps retention extended while an active transfer is live.
     heartbeatTimer = window.setInterval(async () => {
       if (!activeJob || !activeToken) return;
-      if (activeJob.stage === 'delivering' || activeJob.stage === 'ready' || activeJob.stage === 'partial_failure') {
+      if (
+        activeJob.stage === 'delivering' ||
+        activeJob.stage === 'ready' ||
+        activeJob.stage === 'partial_failure'
+      ) {
         const res = await sendHeartbeat(activeJob.id, activeToken);
         if (res && activeJob) {
           activeJob = { ...activeJob, expires_at: res.expires_at };
@@ -203,19 +196,20 @@
     formError = null;
     if (!canSubmit) {
       if (!rawInput.trim()) formError = 'Paste at least one TikTok or YouTube URL first.';
-      else if (parsed.valid.length === 0) formError = 'Fix the invalid URLs highlighted above before downloading.';
-      else if (!maxSizeValidation.ok) formError = maxSizeValidation.error;
+      else if (parsed.valid.length === 0)
+        formError = 'Fix the invalid URLs highlighted above before downloading.';
+      else if (mode === 'advanced' && !maxSizeValidation.ok)
+        formError = maxSizeValidation.error;
       return;
     }
 
+    // Basic mode always uses backend defaults while preserving Advanced selections in state.
+    const submitQuality: QualityPreset = mode === 'basic' ? 'normal' : quality;
+    const submitMaxSize: number | null = mode === 'basic' ? null : maxSizeValidation.value;
+
     submitting = true;
     try {
-      const result = await createJob(
-        rawInput,
-        quality,
-        maxSizeValidation.value,
-        downloadEntirePlaylist && hasEmbeddedPlaylist
-      );
+      const result = await createJob(rawInput, submitQuality, submitMaxSize, true);
       autoTriggeredFor = null;
       attachJob(result.job, result.download_token, true);
       await tick();
@@ -265,7 +259,7 @@
           class:pill-warn={!health.encoder.nvenc_available}
           title={health.encoder.nvenc_available
             ? 'NVIDIA NVENC hardware encoding ready'
-            : health.encoder.nvenc_reason ?? 'Using CPU libx264 fallback'}
+            : 'Using CPU libx264 fallback'}
         >
           <span class="dot"></span>
           {health.encoder.nvenc_available ? 'NVENC' : 'CPU'}
@@ -273,7 +267,7 @@
         <span
           class="status-pill mono"
           class:pill-ok={health.downloader.ytdlp_available}
-          title={`yt-dlp ${health.downloader.ytdlp_version}`}
+          title={health.downloader.ytdlp_available ? 'MP4 pipeline ready' : 'Downloader unavailable'}
         >
           <span class="dot"></span>
           MP4
@@ -284,62 +278,96 @@
     </div>
   </header>
 
-  <main class="workspace">
-    <div class="intro">
-      <h1>Download TikTok &amp; YouTube as MP4</h1>
-      <p>
-        Paste videos or full YouTube playlists. Every output becomes a fast-start MP4 with
-        audio prioritized, optional strict size caps, and automatic browser delivery.
-      </p>
-    </div>
+  <main class="workspace" class:is-basic={mode === 'basic'}>
+    <ModeTabs bind:mode disabled={submitting} />
 
-    <form class="composer-sheet" onsubmit={handleSubmit} novalidate>
-      <LinkArea
-        bind:value={rawInput}
-        {parsed}
-        {wasmReady}
-        disabled={submitting}
-        bind:downloadEntirePlaylist
-        onPasteError={(msg) => (formError = msg)}
-      />
-
-      <div class="divider"></div>
-
-      <OptionsBar
-        bind:quality
-        bind:maxSizeRaw
-        maxSizeError={maxSizeValidation.error}
-        disabled={submitting}
-      />
-
-      {#if formError}
-        <div class="form-error" role="alert">
-          <span class="err-icon">{@html iconAlert}</span>
-          <span>{formError}</span>
+    <div
+      id="tydl-mode-panel"
+      role="tabpanel"
+      aria-labelledby={`tydl-tab-${mode}`}
+      class="panel-wrap"
+    >
+      {#if mode === 'advanced'}
+        <div class="intro">
+          <h1>Download TikTok &amp; YouTube as MP4</h1>
+          <p>
+            Paste videos or full YouTube playlists. Every output becomes a fast-start MP4 with
+            audio prioritized, optional strict size caps, and automatic browser delivery.
+          </p>
         </div>
+      {:else}
+        <h1 class="sr-only">TYDL — Download TikTok and YouTube Videos</h1>
       {/if}
 
-      <div class="submit-row">
-        <span class="submit-meta">
-          {#if isJobRunning}
-            Job in progress below · Click Cancel to stop
-          {:else if wantsZip}
-            Multiple videos or playlist will deliver one ZIP archive
-          {:else}
-            Single video delivers MP4 · Multiple videos deliver one ZIP
-          {/if}
-        </span>
-        <button
-          type="submit"
-          class="btn-primary submit-btn"
-          disabled={!canSubmit}
-          aria-busy={submitting || isJobRunning}
-        >
-          {@html submitting || isJobRunning ? iconSpinner : iconDownload}
-          <span>{submitLabel}</span>
-        </button>
-      </div>
-    </form>
+      <form
+        class="composer-sheet"
+        class:basic-sheet={mode === 'basic'}
+        onsubmit={handleSubmit}
+        novalidate
+      >
+        <LinkArea
+          bind:value={rawInput}
+          {parsed}
+          {wasmReady}
+          disabled={submitting}
+          minimal={mode === 'basic'}
+          onPasteError={(msg) => (formError = msg)}
+        />
+
+        {#if mode === 'advanced'}
+          <div class="divider"></div>
+
+          <OptionsBar
+            bind:quality
+            bind:maxSizeRaw
+            maxSizeError={maxSizeValidation.error}
+            disabled={submitting}
+          />
+        {/if}
+
+        {#if formError}
+          <div class="form-error" role="alert">
+            <span class="err-icon">{@html iconAlert}</span>
+            <span>{formError}</span>
+          </div>
+        {/if}
+
+        {#if mode === 'basic'}
+          <div class="basic-submit-row">
+            <button
+              type="submit"
+              class="btn-primary basic-submit-btn"
+              disabled={!canSubmit}
+              aria-busy={submitting || isJobRunning}
+            >
+              {@html submitting || isJobRunning ? iconSpinner : iconDownload}
+              <span>{submitLabel}</span>
+            </button>
+          </div>
+        {:else}
+          <div class="submit-row">
+            <span class="submit-meta">
+              {#if isJobRunning}
+                Job in progress below · Click Cancel to stop
+              {:else if wantsZip}
+                Multiple videos or playlist will deliver one ZIP archive
+              {:else}
+                Single video delivers MP4 · Multiple videos deliver one ZIP
+              {/if}
+            </span>
+            <button
+              type="submit"
+              class="btn-primary submit-btn"
+              disabled={!canSubmit}
+              aria-busy={submitting || isJobRunning}
+            >
+              {@html submitting || isJobRunning ? iconSpinner : iconDownload}
+              <span>{submitLabel}</span>
+            </button>
+          </div>
+        {/if}
+      </form>
+    </div>
 
     {#if activeJob && activeToken}
       <div bind:this={progressContainer} class="progress-anchor">
@@ -349,6 +377,7 @@
           {sseConnected}
           {remainingText}
           autoTriggered={autoTriggeredFor === activeJob.id}
+          retentionMinutes={health?.limits.retention_minutes ?? 60}
           onCancel={handleCancel}
           onReset={handleReset}
           onManualDownload={handleManualDownload}
@@ -358,7 +387,9 @@
   </main>
 
   <footer class="footer">
-    <span>Files expire after {health?.limits.retention_minutes ?? 60} min and auto-extend while downloading.</span>
+    <span>
+      Files expire after {health?.limits.retention_minutes ?? 60} min and auto-extend while downloading.
+    </span>
     <span class="mono">yt-dlp · FFmpeg · Rust/WASM</span>
   </footer>
 </div>
@@ -458,11 +489,20 @@
     flex: 1;
   }
 
+  .workspace.is-basic {
+    padding-top: clamp(1rem, 6vh, 3.5rem);
+  }
+
+  .panel-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 1.35rem;
+  }
+
   .intro {
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
-    padding-top: 0.5rem;
   }
 
   h1 {
@@ -496,6 +536,11 @@
     gap: 1.25rem;
   }
 
+  .basic-sheet {
+    padding: clamp(1.1rem, 2.8vw, 1.65rem);
+    gap: 1.35rem;
+  }
+
   .divider {
     height: 1px;
     background: #e8ecf0;
@@ -516,6 +561,18 @@
   .err-icon {
     display: inline-flex;
     flex-shrink: 0;
+  }
+
+  .basic-submit-row {
+    display: flex;
+    justify-content: center;
+  }
+
+  .basic-submit-btn {
+    min-width: 240px;
+    min-height: 50px;
+    padding: 0 2rem;
+    font-size: 1rem;
   }
 
   .submit-row {
@@ -554,6 +611,12 @@
   }
 
   @media (max-width: 640px) {
+    .workspace.is-basic {
+      padding-top: 0.5rem;
+    }
+    .basic-submit-btn {
+      width: 100%;
+    }
     .submit-row {
       flex-direction: column-reverse;
       align-items: stretch;

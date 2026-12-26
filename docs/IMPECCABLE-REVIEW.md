@@ -22,3 +22,10 @@ Captured via headless Chromium (`1440×900` desktop and `390×844` mobile) becau
 2. **Desktop intro single-word orphan:** `"delivery."` wrapped alone on a third line. **Fixed:** Tightened phrasing and added `text-wrap: pretty` so the lead forms a balanced 2-line block.
 3. **Mobile empty-state textarea scrollbar:** Long placeholder URLs wrapped to 6 lines on 390px screens, triggering a vertical scrollbar while empty. **Fixed:** Shortened placeholder examples and reduced mobile textarea font size to `0.78125rem` so all 3 lines sit cleanly with zero scrollbar.
 4. **Disabled primary CTA contrast:** Slightly sharpened disabled button background/border/ink (`#e2e8f0` / `#cbd5e1` / `#475569`) against the white composer sheet.
+
+## 4. Basic / Advanced Tabs Redesign Review (2026-12-26)
+- **Direction:** Added a centered segmented `[ Basic | Advanced ]` tab selector (`ModeTabs.svelte`) above the Link Area using the established `#F8F9F7` track + white active tab + Cobalt border/ink grammar (`role="tablist"`, `aria-selected`, Arrow/Home/End keyboard navigation).
+- **Basic tab (default):** Deliberately stripped to the Link Area and a prominent centered `Download Now` button (no quality controls, no max-size input, no playlist confirmation prompt, no intro paragraph).
+- **Advanced tab:** Preserves the complete existing composer (`LinkArea`, `OptionsBar`, live WASM budget readout, `submit-meta` hint, `Download Now`) with shared reactive state (`rawInput`, `activeJob`, `activeToken`) so tab switches never clear URLs or interrupt active jobs.
+- **Static detector (`impeccable detect --json --changed`):** `[]` (0 findings before and after polish fixes).
+- **Live rendered inspection (`desktop-basic.png` 1440×900, `mobile-basic.png` 390×844):** Balanced vertical rhythm, legible `NVENC` / `MP4` readiness pills, crisp disabled CTA, full-width touch-friendly mobile tabs and submit button, zero overflow or clipping. Minor note: on `390×844`, the empty-state footer hint wraps to 2 lines above the `Paste` button; readable and non-blocking.

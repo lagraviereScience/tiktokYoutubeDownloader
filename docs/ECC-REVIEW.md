@@ -28,3 +28,25 @@ Two independent ECC reviews were performed before deployment (`rust-reviewer` an
 - `yt-dlp` performs its own HTTP redirects and DNS resolution outside Rust; pre-flight DNS checks block private IPs at resolution time, while full redirect/rebinding isolation requires host/network-level egress firewalling if desired.
 - `<a download>` and browser `EventSource` still require a query-string token (`?token=...`) because browsers do not attach `Authorization` headers natively to those two primitives. Mitigated with `Referrer-Policy: no-referrer`, 256-bit CSPRNG tokens, and short retention windows.
 - `Cargo.lock` and `frontend/package-lock.json` are generated inside Docker rather than on the host (Rust/Cargo is not installed on the host); export them to Git in a follow-up if reproducible lockfile audits via `cargo-audit`/`npm audit` are needed.
+
+## 4. Concurrency Scheduler & Basic/Advanced Update Review (2026-12-26)
+Two independent ECC reviews (`rust-reviewer` and `security-reviewer`) audited `scheduler.rs`, `config.rs`, `state.rs`, `jobs.rs`, `ffmpeg.rs`, `ytdlp.rs`, `api.rs`, `compose.yaml`, and the new Basic/Advanced Svelte components.
+
+### High Issues Resolved
+1. **Out-of-order `SharedJob` snapshot publishing race (`jobs.rs`)** — Added `publish_mu` + `dirty` flag so concurrent item workers always persist and broadcast strictly latest job snapshots without holding the `record` mutex across DB I/O.
+2. **Non-cooperative `job_timeout_seconds` abort (`jobs.rs`)** — Replaced `tokio::time::timeout` future drop with a cooperative timeout task cancelling the shared `CancellationToken`, letting `JoinSet` run `terminate_child` on process groups, remove `item_work`/`job_dir`, sync latest `shared` state, clear `current_title`, and publish `JobStage::Failed`.
+3. **GPU timeout triggering CPU fallback & unbounded queue waits (`ffmpeg.rs`, `scheduler.rs`)** — Excluded `"timed out"` from GPU→CPU fallback, added type-enforced `transition_to_cpu_fallback(gpu_permit, cancel)` and `transition_to_cpu_retry(permit, cancel)` that take ownership and drop the GPU permit before acquiring a CPU slot, and wrapped fallback/retry queue waits in `tokio::time::timeout(remaining, ...)`.
+4. **Panicked `JoinSet` item task leaving non-terminal status (`jobs.rs`)** — Switched to `join_next_with_id()` with a task-ID map so panicked/aborted tasks call `fail_shared_item` and accurately yield `PartialFailure` when other items succeed.
+5. **Unauthenticated `event_channels` memory leak (`api.rs`)** — Authorized `load_authorized_job` before `subscribe_job`, then re-loaded the snapshot after subscribing to stay both leak-free and race-free.
+6. **Concurrent disk spikes & ungated media-IO (`jobs.rs`, `scheduler.rs`, `ffmpeg.rs`)** — Added a runtime disk-quota re-check after `acquire_download`, delayed `item_work` creation until after acquiring a download slot, gated `resolve_url` with `acquire_download`, added a 4-slot `media_io_sem` for `probe_media`/`remux_faststart`, bounded `libx264` decoder and encoder threads (`-threads 2`), and raised `compose.yaml` headroom to `cpus: 6`, `mem_limit: 6144m`, `pids_limit: 768`.
+
+### Medium / Low Issues Resolved
+- **Pass-2 timeout drift (`ffmpeg.rs`)** — Subtracted pass-1 duration from `attempt_deadline`.
+- **All-failed `encoder_mode` (`jobs.rs`)** — Reports `None` instead of `"stream_copy"` when zero items succeed.
+- **Bounded & sanitized subprocess reads/logs (`ffmpeg.rs`, `ytdlp.rs`, `config.rs`)** — Capped `ffprobe` stdout (`2 MB`) and stderr drains (`256 KB` + drain remainder to prevent child pipe deadlocks), removed raw `yt-dlp`/`ffmpeg` stderr snippets and invalid env values from logs.
+- **Resilient frontend delta fixes (`App.svelte`, `LinkArea.svelte`, `ProgressView.svelte`, `api.ts`)** — Bound `ModeTabs` `disabled`, deduplicated embedded playlist chip counts, removed `undefined` health tooltips, added `rel="noopener"` and dynamic `retentionMinutes` to `ProgressView`, and stopped SSE reconnects strictly on `403`/`404`.
+- **Expanded unit tests (`scheduler.rs`, `config.rs`, `api.rs`)** — Replaced `Notify`/fixed-sleep patterns with `watch` channels and `wait_until` polling, verified 10-DL/4-GPU/3-CPU/7-combined peaks, GPU→CPU release ordering, cancel/timeout waiter drops, overflow/boundary env validation, and `CreateJobRequest` playlist default (`23/23` Rust tests passing).
+
+### Remaining Documented Trade-Offs
+- No per-job active-item cap below the global `MAX_PARALLEL_DOWNLOADS=10` limit, so a single 10+ video playlist utilizes all 10 download slots when the server is idle.
+- `resolve_all_links` uses a total 180s wall-time budget across links; synthetic YouTube Mix/Radio playlists (`list=RD...`) expand up to `TYDL_MAX_PLAYLIST_ITEMS=30` like regular playlists (never silently truncated).

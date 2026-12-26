@@ -23,7 +23,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full architecture diagrams 
 
 ## Key Features
 
-- **Link Area:** Paste one URL, comma-separated URLs, or newline-separated URLs (supports `youtube.com/watch`, `youtu.be`, `shorts`, `playlist?list=`, `youtube.kouskous.stream`, `tiktok.com/@user/video/`, `vm.tiktok.com`, `vt.tiktok.com`, `tiktok.com/t/`). When a video URL also includes a `list=` parameter, a prompt appears under the Link Area offering to download the entire playlist as a single ZIP archive.
+- **Interface (`Basic` / `Advanced` tabs):** Defaults to **Basic** (only the Link Area and **Download Now** button, using backend defaults). **Advanced** exposes video quality presets (`Small` / `Normal` / `High`), strict max size per video (MB) with live WASM budget preview, and processing details. Switching tabs shares URL state and never interrupts active downloads or results.
+- **Link Area & Default Whole-Playlist Downloads:** Paste one URL, comma-separated URLs, or newline-separated URLs (supports `youtube.com/watch`, `youtu.be`, `shorts`, `playlist?list=`, `youtube.kouskous.stream`, `tiktok.com/@user/video/`, `vm.tiktok.com`, `vt.tiktok.com`, `tiktok.com/t/`). YouTube playlist links — including `watch?v=...&list=...` and `youtu.be/...?list=...` — automatically expand and download the **entire playlist** as a single ZIP archive by default (bounded by `TYDL_MAX_PLAYLIST_ITEMS` / `TYDL_MAX_TOTAL_ITEMS_PER_JOB` with explicit warnings, never silently truncated).
+- **Global Processing Concurrency Scheduler:** Centralized Tokio-semaphore scheduler enforcing `MAX_PARALLEL_DOWNLOADS=10`, `MAX_PARALLEL_GPU_ENCODINGS=4`, and `MAX_PARALLEL_CPU_ENCODINGS=3` globally across all users and jobs (up to 7 concurrent encodings). Prefers NVENC; spills smoothly to CPU `libx264` when GPU slots are full; drops failed GPU permits before acquiring CPU fallback slots (never bypassing CPU caps); runs stream-copy remuxes and `ffprobe` through a separate lightweight media-IO pool.
 - **Quality Presets:** `Small` (480p max), `Normal` (720p max), `High` (1080p max). Never upscales beyond source resolution.
 - **Strict Max Size per Video (MB):** Uses conservative decimal MB (`1,000,000` bytes/MB), reserves container overhead and audio bitrate first, verifies actual output bytes on disk, retries with exact 2-pass `libx264` if needed, and reports infeasibility clearly instead of exceeding the cap.
 - **GPU Acceleration + CPU Fallback:** Real 1-frame `256×144` `h264_nvenc` encode probe at startup (`NVIDIA_DRIVER_CAPABILITIES=video`). Any runtime GPU failure automatically falls back to CPU `libx264` without failing the job.
@@ -42,7 +44,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full architecture diagrams 
 | `TYDL_STATIC_DIR` | `/app/static` | Built Svelte + WASM static directory |
 | `TYDL_MAX_CONCURRENT_JOBS` | `3` | Simultaneous executing jobs |
 | `TYDL_MAX_QUEUED_JOBS` | `12` | Max queued jobs before `503` |
-| `TYDL_MAX_CONCURRENT_FFMPEG` | `2` | Simultaneous FFmpeg processes |
+| `MAX_PARALLEL_DOWNLOADS` | `10` | Global simultaneous video downloads across all jobs |
+| `MAX_PARALLEL_GPU_ENCODINGS` | `4` | Global simultaneous NVENC GPU encoding operations |
+| `MAX_PARALLEL_CPU_ENCODINGS` | `3` | Global simultaneous CPU `libx264` encoding operations |
 | `TYDL_MAX_LINKS_PER_REQUEST` | `25` | Max valid URLs accepted per submission |
 | `TYDL_MAX_PLAYLIST_ITEMS` | `30` | Max items queued per playlist (never silently truncated) |
 | `TYDL_MAX_TOTAL_ITEMS_PER_JOB` | `50` | Max total videos across all links/playlists in one job |

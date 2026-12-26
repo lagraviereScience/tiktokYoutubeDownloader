@@ -1,13 +1,13 @@
 <script lang="ts">
   import type { ParsedInput } from './types';
-  import { iconArchive, iconClear, iconClipboard, iconAlert } from './icons';
+  import { iconClear, iconClipboard, iconAlert } from './icons';
 
   interface Props {
     value: string;
     parsed: ParsedInput;
     wasmReady: boolean;
     disabled?: boolean;
-    downloadEntirePlaylist: boolean;
+    minimal?: boolean;
     onPasteError?: (msg: string) => void;
   }
 
@@ -16,18 +16,37 @@
     parsed,
     wasmReady,
     disabled = false,
-    downloadEntirePlaylist = $bindable(),
+    minimal = false,
     onPasteError
   }: Props = $props();
 
   let hasInput = $derived(value.trim().length > 0);
   let totalValid = $derived(parsed.valid.length);
-  let playlistRefLinks = $derived(
+
+  // Embedded playlist references (watch?v=...&list=...) download the full playlist by default.
+  // Deduplicate playlist IDs so multiple links into the same playlist count as one playlist.
+  let embeddedPlaylistLinks = $derived(
     parsed.valid.filter((l) => l.kind === 'video' && Boolean(l.playlist_id))
   );
-  let hasEmbeddedPlaylist = $derived(playlistRefLinks.length > 0);
-  let distinctPlaylistCount = $derived(
-    new Set(playlistRefLinks.map((l) => l.playlist_id)).size
+  let explicitPlaylistIds = $derived(
+    new Set(
+      parsed.valid
+        .filter((l) => l.kind === 'playlist' && Boolean(l.playlist_id))
+        .map((l) => l.playlist_id)
+    )
+  );
+  let distinctEmbeddedNewPlaylists = $derived(
+    new Set(
+      embeddedPlaylistLinks
+        .map((l) => l.playlist_id)
+        .filter((id) => Boolean(id) && !explicitPlaylistIds.has(id))
+    ).size
+  );
+  let displayVideoCount = $derived(
+    Math.max(0, parsed.youtube_video_count - embeddedPlaylistLinks.length)
+  );
+  let displayPlaylistCount = $derived(
+    parsed.youtube_playlist_count + distinctEmbeddedNewPlaylists
   );
 
   async function handlePaste() {
@@ -45,46 +64,60 @@
   }
 </script>
 
-<section class="link-area" aria-label="Video links input">
-  <div class="field-header">
-    <label for="tydl-link-input" class="field-label">Link Area</label>
-    <span class="field-hint">
-      {#if wasmReady}
-        Instant validation · TikTok, YouTube videos &amp; playlists
-      {:else}
-        TikTok, YouTube videos &amp; playlists
-      {/if}
-    </span>
-  </div>
+<section class="link-area" class:is-minimal={minimal} aria-label="Video links input">
+  {#if minimal}
+    <label for="tydl-link-input" class="sr-only">Paste your links</label>
+  {:else}
+    <div class="field-header">
+      <label for="tydl-link-input" class="field-label">Link Area</label>
+      <span class="field-hint">
+        {#if wasmReady}
+          Instant validation · TikTok, YouTube videos &amp; playlists
+        {:else}
+          TikTok, YouTube videos &amp; playlists
+        {/if}
+      </span>
+    </div>
+  {/if}
 
   <div class="textarea-shell" class:has-error={hasInput && parsed.invalid.length > 0 && totalValid === 0}>
     <textarea
       id="tydl-link-input"
       bind:value
       {disabled}
-      rows="5"
+      rows={minimal ? 6 : 5}
       spellcheck="false"
       autocomplete="off"
-      placeholder="https://youtube.com/watch?v=...&#10;https://youtube.com/playlist?list=...&#10;https://tiktok.com/@user/video/..."
+      placeholder={minimal
+        ? 'Paste your TikTok, YouTube video, or playlist links…'
+        : 'https://youtube.com/watch?v=...\nhttps://youtube.com/playlist?list=...\nhttps://tiktok.com/@user/video/...'}
       aria-describedby="link-parse-summary"
     ></textarea>
 
     <div class="textarea-footer">
       <div id="link-parse-summary" class="parse-chips" aria-live="polite">
         {#if !hasInput}
-          <span class="chip-muted">Separate multiple links with commas or new lines</span>
+          <span class="chip-muted">
+            {minimal
+              ? 'One link, commas, or new lines · playlists download in full'
+              : 'Separate multiple links with commas or new lines · playlists download in full'}
+          </span>
         {:else}
-          {#if parsed.youtube_video_count > 0}
-            <span class="chip chip-ok mono">{parsed.youtube_video_count} YouTube</span>
+          {#if displayVideoCount > 0}
+            <span class="chip chip-ok mono">{displayVideoCount} YouTube</span>
           {/if}
-          {#if parsed.youtube_playlist_count > 0}
-            <span class="chip chip-accent mono">{parsed.youtube_playlist_count} Playlist{parsed.youtube_playlist_count > 1 ? 's' : ''}</span>
+          {#if displayPlaylistCount > 0}
+            <span class="chip chip-accent mono">
+              {displayPlaylistCount} Playlist{displayPlaylistCount > 1 ? 's' : ''} (ZIP)
+            </span>
           {/if}
           {#if parsed.tiktok_count > 0}
             <span class="chip chip-ok mono">{parsed.tiktok_count} TikTok</span>
           {/if}
           {#if parsed.duplicate_count > 0}
-            <span class="chip chip-warn mono">{parsed.duplicate_count} duplicate{parsed.duplicate_count > 1 ? 's' : ''} skipped</span>
+            <span class="chip chip-warn mono">
+              {parsed.duplicate_count} duplicate{parsed.duplicate_count > 1 ? 's' : ''} skipped
+            </span>
           {/if}
           {#if parsed.invalid.length > 0}
             <span class="chip chip-danger mono">{parsed.invalid.length} invalid</span>
@@ -106,35 +139,6 @@
       </div>
     </div>
   </div>
-
-  {#if hasInput && hasEmbeddedPlaylist}
-    <div
-      class="playlist-prompt"
-      class:is-selected={downloadEntirePlaylist}
-      role="status"
-      aria-live="polite"
-    >
-      <div class="playlist-copy">
-        <span class="playlist-icon">{@html iconArchive}</span>
-        <span>
-          {#if downloadEntirePlaylist}
-            Entire playlist selected ({distinctPlaylistCount} playlist{distinctPlaylistCount > 1 ? 's' : ''}) — all videos will be packaged into one ZIP.
-          {:else}
-            Playlist detected in this link. Download the entire playlist as a ZIP?
-          {/if}
-        </span>
-      </div>
-      <button
-        type="button"
-        class={downloadEntirePlaylist ? 'btn-ghost playlist-toggle' : 'btn-playlist'}
-        aria-pressed={downloadEntirePlaylist}
-        onclick={() => (downloadEntirePlaylist = !downloadEntirePlaylist)}
-        {disabled}
-      >
-        {downloadEntirePlaylist ? 'Single video only' : 'Download entire playlist'}
-      </button>
-    </div>
-  {/if}
 
   {#if hasInput && parsed.invalid.length > 0}
     <ul class="invalid-list" aria-label="Invalid links">
@@ -210,9 +214,16 @@
     caret-color: var(--color-accent);
   }
 
+  .is-minimal textarea {
+    min-height: 196px;
+    padding: 1.15rem 1.2rem;
+    font-size: 0.9rem;
+  }
+
   textarea::placeholder {
     color: var(--color-ink-subtle);
-    opacity: 0.78;
+    font-family: var(--font-sans);
+    opacity: 0.82;
   }
 
   textarea:focus {
@@ -289,68 +300,6 @@
     margin-left: auto;
   }
 
-  .playlist-prompt {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0.65rem 0.85rem;
-    border: 1px solid var(--color-accent-border);
-    border-radius: var(--radius-control);
-    background: var(--color-accent-soft);
-    color: var(--color-ink);
-    font-size: 0.8125rem;
-    flex-wrap: wrap;
-    transition: background-color 160ms var(--ease-out-expo), border-color 160ms var(--ease-out-expo);
-  }
-
-  .playlist-prompt.is-selected {
-    border-color: var(--color-ok-border);
-    background: var(--color-ok-soft);
-    color: #065f46;
-  }
-
-  .playlist-copy {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    min-width: 0;
-  }
-
-  .playlist-icon {
-    display: inline-flex;
-    color: var(--color-accent);
-    flex-shrink: 0;
-  }
-
-  .playlist-prompt.is-selected .playlist-icon {
-    color: var(--color-ok);
-  }
-
-  .btn-playlist {
-    display: inline-flex;
-    align-items: center;
-    min-height: 32px;
-    padding: 0 0.75rem;
-    border: 1px solid var(--color-accent);
-    border-radius: var(--radius-chip);
-    background: var(--color-accent);
-    color: #ffffff;
-    font-size: 0.78125rem;
-    font-weight: 600;
-    white-space: nowrap;
-    transition: background-color 150ms var(--ease-out-expo), border-color 150ms var(--ease-out-expo);
-  }
-
-  .btn-playlist:hover:not(:disabled) {
-    background: var(--color-accent-hover);
-    border-color: var(--color-accent-hover);
-  }
-
-  .playlist-toggle {
-    white-space: nowrap;
-  }
-
   .invalid-list {
     list-style: none;
     margin: 0;
@@ -397,6 +346,11 @@
       font-size: 0.78125rem;
       min-height: 132px;
       padding: 0.85rem 0.9rem;
+    }
+    .is-minimal textarea {
+      min-height: 164px;
+      padding: 0.95rem 1rem;
+      font-size: 0.84375rem;
     }
     .textarea-footer {
       padding: 0.5rem 0.75rem;

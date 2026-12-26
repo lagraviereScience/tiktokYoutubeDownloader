@@ -54,7 +54,7 @@ export async function createJob(
   input: string,
   quality: QualityPreset,
   maxSizeMb: number | null,
-  downloadEntirePlaylist = false
+  downloadEntirePlaylist = true
 ): Promise<CreateJobResult> {
   const res = await fetch('/api/jobs', {
     method: 'POST',
@@ -156,12 +156,18 @@ export function subscribeJobEvents(
       source?.close();
       onConnectionChange(false);
       if (closed) return;
-      // Stop reconnecting permanently if job expired or token rejected (404/403).
+      // Stop reconnecting permanently only if job expired or token rejected (403/404).
       try {
-        await fetchJob(jobId, token);
+        const probe = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (probe.status === 403 || probe.status === 404) {
+          closed = true;
+          return;
+        }
       } catch {
-        closed = true;
-        return;
+        // Transient network error — keep retrying with backoff.
       }
       retries += 1;
       const delayMs = Math.min(1000 * 2 ** Math.min(retries, 4), 12000);
