@@ -1,0 +1,10 @@
+[package]
+name = "tydl-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared URL parsing, validation, filename sanitization, and size-budget math for TYDL"
+
+[dependencies]
+serde.workspace = true
+url.workspace = true

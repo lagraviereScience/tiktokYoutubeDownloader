@@ -1,0 +1,12 @@
+.git
+target
+frontend/node_modules
+frontend/dist
+frontend/src/wasm
+.impeccable
+docs
+*.md
+!README.md
+testr
+.env
+*.token

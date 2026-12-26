@@ -1,0 +1,31 @@
+[package]
+name = "tydl-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TYDL async Rust backend serving the Svelte/WASM frontend and processing video jobs"
+
+[dependencies]
+axum = { version = "0.8", features = ["tokio", "http1", "json"] }
+bytes = "1.10"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "set-header", "trace", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tydl-core = { path = "../tydl-core" }
+url.workspace = true
+uuid = { version = "1.11", features = ["v4", "serde"] }
+zip = { version = "2.2", default-features = false, features = ["time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

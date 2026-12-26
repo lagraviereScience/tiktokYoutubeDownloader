@@ -1,0 +1,510 @@
+<script lang="ts">
+  import { onMount, onDestroy } from 'svelte';
+  import LinkArea from './lib/LinkArea.svelte';
+  import OptionsBar from './lib/OptionsBar.svelte';
+  import ProgressView from './lib/ProgressView.svelte';
+  import {
+    buildDownloadUrl,
+    cancelJob,
+    clearActiveJob,
+    createJob,
+    fetchHealth,
+    fetchJob,
+    loadActiveJob,
+    saveActiveJob,
+    sendHeartbeat,
+    subscribeJobEvents
+  } from './lib/api';
+  import { emptyParsedInput, initWasm, parseLinks, validateMaxSize } from './lib/wasm';
+  import { iconAlert, iconBrandMark, iconDownload } from './lib/icons';
+  import type { HealthInfo, JobRecord, QualityPreset } from './lib/types';
+
+  let rawInput = $state('');
+  let quality = $state<QualityPreset>('normal');
+  let maxSizeRaw = $state('');
+  let wasmReady = $state(false);
+  let health = $state<HealthInfo | null>(null);
+
+  let submitting = $state(false);
+  let formError = $state<string | null>(null);
+
+  let activeJob = $state<JobRecord | null>(null);
+  let activeToken = $state<string | null>(null);
+  let sseConnected = $state(true);
+  let autoTriggeredFor = $state<string | null>(null);
+  let nowMs = $state(Date.now());
+
+  let unsubSse: (() => void) | null = null;
+  let tickTimer: number | undefined;
+  let heartbeatTimer: number | undefined;
+
+  let parsed = $derived.by(() => {
+    // Re-evaluate cleanly once WASM finishes initializing or input changes.
+    const _ready = wasmReady;
+    void _ready;
+    if (!rawInput.trim()) return emptyParsedInput();
+    return parseLinks(rawInput);
+  });
+
+  let maxSizeValidation = $derived.by(() => {
+    const trimmed = maxSizeRaw.trim();
+    if (!trimmed) return { ok: true, value: null as number | null, error: null as string | null };
+    const mb = Number(trimmed);
+    const check = validateMaxSize(mb);
+    return { ok: check.ok, value: check.ok ? mb : null, error: check.error };
+  });
+
+  let canSubmit = $derived(
+    !submitting && parsed.valid.length > 0 && maxSizeValidation.ok
+  );
+
+  let downloadUrl = $derived(
+    activeJob && activeToken ? buildDownloadUrl(activeJob.id, activeToken) : ''
+  );
+
+  let remainingText = $derived.by(() => {
+    if (!activeJob) return '';
+    const diffMs = new Date(activeJob.expires_at).getTime() - nowMs;
+    if (diffMs <= 0) return 'Expired';
+    const totalSec = Math.floor(diffMs / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}m ${String(secs).padStart(2, '0')}s left`;
+  });
+
+  let submitLabel = $derived.by(() => {
+    if (submitting) return 'Starting…';
+    if (parsed.valid.length === 1) return 'Download Now · 1 link';
+    if (parsed.valid.length > 1) return `Download Now · ${parsed.valid.length} links`;
+    return 'Download Now';
+  });
+
+  onMount(async () => {
+    wasmReady = await initWasm();
+
+    fetchHealth()
+      .then((h) => (health = h))
+      .catch(() => (health = null));
+
+    tickTimer = window.setInterval(() => {
+      nowMs = Date.now();
+    }, 1000);
+
+    // Restore an active or ready job across page refreshes / temporary disconnects.
+    const stored = loadActiveJob();
+    if (stored) {
+      try {
+        const job = await fetchJob(stored.id, stored.token);
+        attachJob(job, stored.token, false);
+      } catch {
+        clearActiveJob();
+      }
+    }
+  });
+
+  onDestroy(() => {
+    detachStreams();
+    if (tickTimer !== undefined) window.clearInterval(tickTimer);
+  });
+
+  function detachStreams() {
+    unsubSse?.();
+    unsubSse = null;
+    if (heartbeatTimer !== undefined) {
+      window.clearInterval(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  }
+
+  function attachJob(job: JobRecord, token: string, allowAutoDownload: boolean) {
+    detachStreams();
+    activeJob = job;
+    activeToken = token;
+    saveActiveJob({ id: job.id, token });
+
+    unsubSse = subscribeJobEvents(
+      job.id,
+      token,
+      (updated) => {
+        activeJob = updated;
+        if (
+          allowAutoDownload &&
+          updated.output_filename &&
+          (updated.stage === 'ready' || updated.stage === 'partial_failure') &&
+          autoTriggeredFor !== updated.id
+        ) {
+          triggerBrowserDownload(updated.id, token, updated.output_filename);
+        }
+      },
+      (connected) => {
+        sseConnected = connected;
+      }
+    );
+
+    // Heartbeat keeps retention extended while an active transfer is live.
+    heartbeatTimer = window.setInterval(async () => {
+      if (!activeJob || !activeToken) return;
+      if (activeJob.stage === 'delivering' || activeJob.stage === 'ready' || activeJob.stage === 'partial_failure') {
+        const res = await sendHeartbeat(activeJob.id, activeToken);
+        if (res && activeJob) {
+          activeJob = { ...activeJob, expires_at: res.expires_at };
+        }
+      }
+    }, 30000);
+  }
+
+  function triggerBrowserDownload(jobId: string, token: string, filename: string) {
+    autoTriggeredFor = jobId;
+    const anchor = document.createElement('a');
+    anchor.href = buildDownloadUrl(jobId, token);
+    anchor.download = filename;
+    anchor.rel = 'noopener';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+
+  async function handleSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    formError = null;
+    if (!canSubmit) {
+      if (!rawInput.trim()) formError = 'Paste at least one TikTok or YouTube URL first.';
+      else if (parsed.valid.length === 0) formError = 'Fix the invalid URLs highlighted above before downloading.';
+      else if (!maxSizeValidation.ok) formError = maxSizeValidation.error;
+      return;
+    }
+
+    submitting = true;
+    try {
+      const result = await createJob(rawInput, quality, maxSizeValidation.value);
+      autoTriggeredFor = null;
+      attachJob(result.job, result.download_token, true);
+    } catch (err) {
+      formError = err instanceof Error ? err.message : 'Unable to start download job.';
+    } finally {
+      submitting = false;
+    }
+  }
+
+  async function handleCancel() {
+    if (!activeJob || !activeToken) return;
+    try {
+      await cancelJob(activeJob.id, activeToken);
+    } catch {
+      formError = 'Could not send cancellation request.';
+    }
+  }
+
+  function handleReset() {
+    detachStreams();
+    clearActiveJob();
+    activeJob = null;
+    activeToken = null;
+    autoTriggeredFor = null;
+    formError = null;
+  }
+
+  function handleManualDownload() {
+    if (activeJob) autoTriggeredFor = activeJob.id;
+  }
+</script>
+
+<div class="page-shell">
+  <header class="topbar">
+    <a href="/" class="brand" aria-label="TYDL Home">
+      <span class="brand-mark">{@html iconBrandMark}</span>
+      <span class="brand-word">TYDL</span>
+    </a>
+
+    <div class="readiness" aria-label="Server status">
+      {#if health}
+        <span
+          class="status-pill mono"
+          class:pill-ok={health.encoder.nvenc_available}
+          class:pill-warn={!health.encoder.nvenc_available}
+          title={health.encoder.nvenc_available
+            ? 'NVIDIA NVENC hardware encoding ready'
+            : health.encoder.nvenc_reason ?? 'Using CPU libx264 fallback'}
+        >
+          <span class="dot"></span>
+          {health.encoder.nvenc_available ? 'NVENC' : 'CPU'}
+        </span>
+        <span
+          class="status-pill mono"
+          class:pill-ok={health.downloader.ytdlp_available}
+          title={`yt-dlp ${health.downloader.ytdlp_version}`}
+        >
+          <span class="dot"></span>
+          MP4
+        </span>
+      {:else}
+        <span class="status-pill mono pill-muted">Checking…</span>
+      {/if}
+    </div>
+  </header>
+
+  <main class="workspace">
+    <div class="intro">
+      <h1>Download TikTok &amp; YouTube as MP4</h1>
+      <p>
+        Paste videos or full YouTube playlists. Every output becomes a fast-start MP4 with
+        audio prioritized, optional strict size caps, and automatic browser delivery.
+      </p>
+    </div>
+
+    <form class="composer-sheet" onsubmit={handleSubmit} novalidate>
+      <LinkArea
+        bind:value={rawInput}
+        {parsed}
+        {wasmReady}
+        disabled={submitting}
+        onPasteError={(msg) => (formError = msg)}
+      />
+
+      <div class="divider"></div>
+
+      <OptionsBar
+        bind:quality
+        bind:maxSizeRaw
+        maxSizeError={maxSizeValidation.error}
+        disabled={submitting}
+      />
+
+      {#if formError}
+        <div class="form-error" role="alert">
+          <span class="err-icon">{@html iconAlert}</span>
+          <span>{formError}</span>
+        </div>
+      {/if}
+
+      <div class="submit-row">
+        <span class="submit-meta">
+          Single video delivers MP4 · Multiple videos deliver one ZIP
+        </span>
+        <button type="submit" class="btn-primary submit-btn" disabled={!canSubmit}>
+          {@html iconDownload}
+          <span>{submitLabel}</span>
+        </button>
+      </div>
+    </form>
+
+    {#if activeJob && activeToken}
+      <ProgressView
+        job={activeJob}
+        {downloadUrl}
+        {sseConnected}
+        {remainingText}
+        autoTriggered={autoTriggeredFor === activeJob.id}
+        onCancel={handleCancel}
+        onReset={handleReset}
+        onManualDownload={handleManualDownload}
+      />
+    {/if}
+  </main>
+
+  <footer class="footer">
+    <span>Files expire after {health?.limits.retention_minutes ?? 60} min and auto-extend while downloading.</span>
+    <span class="mono">yt-dlp · FFmpeg · Rust/WASM</span>
+  </footer>
+</div>
+
+<style>
+  .page-shell {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    max-width: 820px;
+    margin: 0 auto;
+    padding: 1.25rem clamp(1rem, 4vw, 2rem) 2.5rem;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding-bottom: 1.5rem;
+  }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    text-decoration: none;
+    color: var(--color-ink);
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    color: var(--color-accent);
+  }
+
+  .brand-word {
+    font-family: var(--font-display);
+    font-size: 1.125rem;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+  }
+
+  .readiness {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.24rem 0.6rem;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-chip);
+    background: var(--color-surface);
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: var(--color-ink-muted);
+  }
+
+  .status-pill .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--color-border-strong);
+  }
+
+  .pill-ok {
+    border-color: var(--color-ok-border);
+    background: var(--color-ok-soft);
+    color: var(--color-ok);
+  }
+
+  .pill-ok .dot {
+    background: var(--color-ok);
+  }
+
+  .pill-warn {
+    border-color: var(--color-warn-border);
+    background: var(--color-warn-soft);
+    color: var(--color-warn);
+  }
+
+  .pill-warn .dot {
+    background: var(--color-warn);
+  }
+
+  .pill-muted {
+    color: var(--color-ink-subtle);
+  }
+
+  .workspace {
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+    flex: 1;
+  }
+
+  .intro {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding-top: 0.5rem;
+  }
+
+  h1 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: clamp(1.625rem, 3.2vw, 2.125rem);
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.12;
+    color: var(--color-ink);
+    text-wrap: balance;
+  }
+
+  .intro p {
+    margin: 0;
+    max-width: 64ch;
+    font-size: 0.96875rem;
+    line-height: 1.55;
+    color: var(--color-ink-muted);
+    text-wrap: pretty;
+  }
+
+  .composer-sheet {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sheet);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-sheet);
+    padding: clamp(1.1rem, 2.8vw, 1.5rem);
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+  }
+
+  .divider {
+    height: 1px;
+    background: #e8ecf0;
+  }
+
+  .form-error {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.65rem 0.85rem;
+    border: 1px solid var(--color-danger-border);
+    border-radius: var(--radius-control);
+    background: var(--color-danger-soft);
+    color: var(--color-danger);
+    font-size: 0.8125rem;
+  }
+
+  .err-icon {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .submit-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding-top: 0.25rem;
+    flex-wrap: wrap;
+  }
+
+  .submit-meta {
+    font-size: 0.78125rem;
+    color: var(--color-ink-subtle);
+  }
+
+  .submit-btn {
+    min-width: 210px;
+  }
+
+  .footer {
+    margin-top: 2.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--color-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    font-size: 0.76rem;
+    color: var(--color-ink-subtle);
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 640px) {
+    .submit-row {
+      flex-direction: column-reverse;
+      align-items: stretch;
+    }
+    .submit-meta {
+      text-align: center;
+    }
+    .submit-btn {
+      width: 100%;
+    }
+  }
+</style>

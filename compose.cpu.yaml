@@ -1,0 +1,11 @@
+# CPU-only override: run with `docker compose -f compose.yaml -f compose.cpu.yaml up -d`
+# Removes the NVIDIA GPU reservation and forces libx264 CPU encoding cleanly.
+services:
+  tydl:
+    environment:
+      - TYDL_ENABLE_GPU=false
+      - NVIDIA_VISIBLE_DEVICES=void
+    deploy:
+      resources:
+        reservations:
+          devices: []

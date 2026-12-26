@@ -1,0 +1,773 @@
+<script lang="ts">
+  import type { JobRecord, JobStage } from './types';
+  import { formatBytes } from './wasm';
+  import {
+    iconAlert,
+    iconArchive,
+    iconCheck,
+    iconClear,
+    iconDownload,
+    iconTiktok,
+    iconYoutube
+  } from './icons';
+
+  interface Props {
+    job: JobRecord;
+    downloadUrl: string;
+    sseConnected: boolean;
+    remainingText: string;
+    autoTriggered: boolean;
+    onCancel: () => void;
+    onReset: () => void;
+    onManualDownload: () => void;
+  }
+
+  let {
+    job,
+    downloadUrl,
+    sseConnected,
+    remainingText,
+    autoTriggered,
+    onCancel,
+    onReset,
+    onManualDownload
+  }: Props = $props();
+
+  const STAGE_STEPS: { key: JobStage[]; label: string }[] = [
+    { key: ['resolving_urls'], label: 'Resolve' },
+    { key: ['extracting_playlists'], label: 'Playlist' },
+    { key: ['downloading'], label: 'Download' },
+    { key: ['compressing'], label: 'Compress' },
+    { key: ['packaging_zip'], label: 'Package' },
+    { key: ['ready', 'partial_failure'], label: 'Ready' },
+    { key: ['delivering', 'completed'], label: 'Deliver' }
+  ];
+
+  const STAGE_LABEL: Record<JobStage, string> = {
+    queued: 'Queued for processing',
+    resolving_urls: 'Resolving URLs',
+    extracting_playlists: 'Extracting playlist entries',
+    downloading: 'Downloading source videos',
+    compressing: 'Compressing and converting to MP4',
+    packaging_zip: 'Preparing ZIP archive',
+    ready: 'Ready to download',
+    delivering: 'Delivering files to your browser',
+    completed: 'Download complete',
+    partial_failure: 'Ready (some items failed)',
+    failed: 'Job failed',
+    cancelled: 'Job cancelled'
+  };
+
+  let isActive = $derived(
+    job.stage === 'queued' ||
+      job.stage === 'resolving_urls' ||
+      job.stage === 'extracting_playlists' ||
+      job.stage === 'downloading' ||
+      job.stage === 'compressing' ||
+      job.stage === 'packaging_zip'
+  );
+
+  let isDownloadable = $derived(
+    Boolean(job.output_filename) &&
+      (job.stage === 'ready' ||
+        job.stage === 'partial_failure' ||
+        job.stage === 'delivering' ||
+        job.stage === 'completed')
+  );
+
+  let isIndeterminate = $derived(
+    isActive && (job.overall_progress === null || job.stage === 'resolving_urls' || job.stage === 'extracting_playlists' || job.stage === 'packaging_zip' || job.stage === 'queued')
+  );
+
+  let currentStepIndex = $derived.by(() => {
+    const idx = STAGE_STEPS.findIndex((s) => s.key.includes(job.stage));
+    if (idx >= 0) return idx;
+    if (job.stage === 'queued') return -1;
+    return -1;
+  });
+
+  function encoderLabel(mode: string | null): string {
+    switch (mode) {
+      case 'nvenc':
+        return 'NVENC GPU';
+      case 'cpu_fallback':
+        return 'CPU libx264 (GPU fallback)';
+      case 'cpu':
+        return 'CPU libx264';
+      case 'stream_copy':
+        return 'Stream copy (no re-encode)';
+      default:
+        return 'Pending';
+    }
+  }
+
+  function itemEncoderShort(enc: string | null): string {
+    switch (enc) {
+      case 'nvenc':
+        return 'NVENC';
+      case 'cpu_fallback':
+        return 'CPU fallback';
+      case 'cpu':
+        return 'libx264';
+      case 'stream_copy':
+        return 'Copy';
+      default:
+        return '';
+    }
+  }
+</script>
+
+<section class="job-sheet" aria-label="Download progress and results" aria-live="polite">
+  <div class="job-header">
+    <div class="job-title-group">
+      <div class="stage-heading-row">
+        <span
+          class="status-dot"
+          class:is-active={isActive}
+          class:is-ok={job.stage === 'ready' || job.stage === 'delivering' || job.stage === 'completed'}
+          class:is-warn={job.stage === 'partial_failure'}
+          class:is-danger={job.stage === 'failed' || job.stage === 'cancelled'}
+        ></span>
+        <h2 class="stage-title">{STAGE_LABEL[job.stage]}</h2>
+        {#if !sseConnected && isActive}
+          <span class="reconnect-chip">Reconnecting…</span>
+        {/if}
+      </div>
+      {#if job.current_title}
+        <p class="current-title">{job.current_title}</p>
+      {/if}
+    </div>
+
+    <div class="header-actions">
+      {#if isActive}
+        <button type="button" class="btn-danger-outline" onclick={onCancel}>
+          {@html iconClear}
+          <span>Cancel</span>
+        </button>
+      {:else}
+        <button type="button" class="btn-ghost" onclick={onReset}>New download</button>
+      {/if}
+    </div>
+  </div>
+
+  <!-- 7-stage horizontal progress stepper -->
+  <ol class="stepper" aria-label="Processing stages">
+    {#each STAGE_STEPS as step, i}
+      <li
+        class="step-item"
+        class:is-done={currentStepIndex > i}
+        class:is-current={currentStepIndex === i}
+      >
+        <span class="step-marker" aria-hidden="true"></span>
+        <span class="step-label">{step.label}</span>
+      </li>
+    {/each}
+  </ol>
+
+  <!-- Overall progress bar -->
+  <div class="overall-block">
+    <div class="progress-track">
+      <div
+        class="progress-fill"
+        class:is-indeterminate={isIndeterminate}
+        class:is-ok={job.stage === 'ready' || job.stage === 'delivering' || job.stage === 'completed'}
+        class:is-warn={job.stage === 'partial_failure'}
+        class:is-danger={job.stage === 'failed' || job.stage === 'cancelled'}
+        style={`width: ${Math.max(2, Math.round(job.overall_progress ?? 0))}%`}
+      ></div>
+    </div>
+
+    <div class="metrics-row mono">
+      <span>
+        {#if job.total_items > 0}
+          {job.completed_items}/{job.total_items} ready
+          {#if job.failed_items > 0} · {job.failed_items} failed{/if}
+          {#if job.active_items > 0} · {job.active_items} active{/if}
+        {:else}
+          Scanning links…
+        {/if}
+      </span>
+      <span class="metrics-right">
+        {#if job.encoder_mode}
+          <span class="enc-tag" class:enc-warn={job.encoder_mode === 'cpu_fallback'}>
+            {encoderLabel(job.encoder_mode)}
+          </span>
+        {/if}
+        {#if !isIndeterminate && job.overall_progress !== null}
+          <span>{Math.round(job.overall_progress)}%</span>
+        {/if}
+      </span>
+    </div>
+  </div>
+
+  {#if job.error}
+    <div class="notice notice-danger" role="alert">
+      <span class="notice-icon">{@html iconAlert}</span>
+      <span>{job.error}</span>
+    </div>
+  {/if}
+
+  {#if job.warnings.length > 0}
+    <div class="notice notice-warn">
+      <span class="notice-icon">{@html iconAlert}</span>
+      <ul>
+        {#each job.warnings as w}
+          <li>{w}</li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
+  {#if isDownloadable}
+    <div class="download-bar">
+      <div class="download-meta">
+        <span class="dl-icon" class:is-zip={job.output_kind === 'zip'}>
+          {@html job.output_kind === 'zip' ? iconArchive : iconCheck}
+        </span>
+        <div>
+          <p class="dl-filename mono">{job.output_filename}</p>
+          <p class="dl-sub">
+            {job.output_kind === 'zip' ? 'ZIP archive of individual MP4 files' : 'Verified MP4 video'}
+            · <span class="mono">{formatBytes(job.output_size_bytes)}</span>
+            {#if autoTriggered} · Download started automatically{/if}
+          </p>
+        </div>
+      </div>
+
+      <div class="dl-actions">
+        <a
+          href={downloadUrl}
+          class="btn-primary dl-btn"
+          download={job.output_filename ?? undefined}
+          onclick={onManualDownload}
+        >
+          {@html iconDownload}
+          <span>{job.output_kind === 'zip' ? 'Download ZIP' : 'Download MP4'}</span>
+        </a>
+      </div>
+    </div>
+
+    <div class="retention-bar mono">
+      <span>Retention: {remainingText}</span>
+      <span>Auto-extends by 60 min while downloading</span>
+    </div>
+  {/if}
+
+  {#if job.items.length > 0}
+    <div class="items-wrap">
+      <div class="items-head">
+        <span>Video</span>
+        <span>Status &amp; Output</span>
+      </div>
+      <ul class="items-list">
+        {#each job.items as item (item.id)}
+          <li class="item-row" class:is-failed={item.status === 'failed'}>
+            <div class="item-main">
+              <span class="platform-icon" title={item.platform === 'youtube' ? 'YouTube' : 'TikTok'}>
+                {@html item.platform === 'youtube' ? iconYoutube : iconTiktok}
+              </span>
+              <div class="item-text">
+                <p class="item-title">{item.title}</p>
+                {#if item.status === 'downloading' || item.status === 'compressing'}
+                  {@const pct = item.status === 'downloading' ? item.download_progress : item.compress_progress}
+                  <div class="item-progress">
+                    <div class="progress-track thin">
+                      <div
+                        class="progress-fill"
+                        class:is-indeterminate={pct === null}
+                        style={`width: ${Math.max(2, Math.round(pct ?? 0))}%`}
+                      ></div>
+                    </div>
+                    <span class="item-pct mono">
+                      {item.status === 'downloading' ? 'DL' : 'MP4'}
+                      {pct !== null ? ` ${Math.round(pct)}%` : ''}
+                    </span>
+                  </div>
+                {/if}
+                {#if item.warning}
+                  <p class="item-warn">{item.warning}</p>
+                {/if}
+                {#if item.error}
+                  <p class="item-error">{item.error}</p>
+                {/if}
+              </div>
+            </div>
+
+            <div class="item-right mono">
+              {#if item.status === 'ready'}
+                <span class="badge badge-ok">{formatBytes(item.output_size_bytes)}</span>
+                {#if item.encoder_used}
+                  <span class="meta-pill">{itemEncoderShort(item.encoder_used)}</span>
+                {/if}
+                {#if item.audio_strategy}
+                  <span class="meta-pill">
+                    {item.audio_strategy === 'copy'
+                      ? 'Audio copy'
+                      : `AAC ${item.audio_bitrate_kbps ?? ''}k`}
+                  </span>
+                {/if}
+              {:else if item.status === 'failed'}
+                <span class="badge badge-danger">Failed</span>
+              {:else if item.status === 'cancelled'}
+                <span class="badge badge-muted">Cancelled</span>
+              {:else if item.status === 'downloading'}
+                <span class="badge badge-accent">Downloading</span>
+              {:else if item.status === 'compressing'}
+                <span class="badge badge-accent">Compressing</span>
+              {:else}
+                <span class="badge badge-muted">Pending</span>
+              {/if}
+            </div>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+</section>
+
+<style>
+  .job-sheet {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sheet);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-sheet);
+    overflow: hidden;
+    animation: sheet-enter 280ms var(--ease-out-expo);
+  }
+
+  @keyframes sheet-enter {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  .job-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 1.25rem 1.375rem 0.95rem;
+  }
+
+  .job-title-group {
+    min-width: 0;
+  }
+
+  .stage-heading-row {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    flex-wrap: wrap;
+  }
+
+  .status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
+    background: var(--color-border-strong);
+    flex-shrink: 0;
+  }
+
+  .status-dot.is-active {
+    background: var(--color-accent);
+  }
+
+  .status-dot.is-ok {
+    background: var(--color-ok);
+  }
+
+  .status-dot.is-warn {
+    background: var(--color-warn);
+  }
+
+  .status-dot.is-danger {
+    background: var(--color-danger);
+  }
+
+  .stage-title {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 1.0625rem;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--color-ink);
+  }
+
+  .reconnect-chip {
+    font-size: 0.72rem;
+    color: var(--color-warn);
+    background: var(--color-warn-soft);
+    border: 1px solid var(--color-warn-border);
+    padding: 0.1rem 0.45rem;
+    border-radius: var(--radius-chip);
+  }
+
+  .current-title {
+    margin: 0.3rem 0 0;
+    font-size: 0.84375rem;
+    color: var(--color-ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .header-actions {
+    flex-shrink: 0;
+  }
+
+  .stepper {
+    list-style: none;
+    margin: 0;
+    padding: 0 1.375rem 0.9rem;
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 0.35rem;
+  }
+
+  .step-item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    align-items: flex-start;
+  }
+
+  .step-marker {
+    width: 100%;
+    height: 3px;
+    border-radius: 999px;
+    background: #e5e8ec;
+  }
+
+  .step-item.is-done .step-marker {
+    background: var(--color-ok);
+  }
+
+  .step-item.is-current .step-marker {
+    background: var(--color-accent);
+  }
+
+  .step-label {
+    font-size: 0.7rem;
+    color: var(--color-ink-subtle);
+    font-weight: 500;
+  }
+
+  .step-item.is-done .step-label {
+    color: var(--color-ok);
+  }
+
+  .step-item.is-current .step-label {
+    color: var(--color-accent);
+    font-weight: 600;
+  }
+
+  .overall-block {
+    padding: 0 1.375rem 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .metrics-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    font-size: 0.76rem;
+    color: var(--color-ink-muted);
+    flex-wrap: wrap;
+  }
+
+  .metrics-right {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+  }
+
+  .enc-tag {
+    color: var(--color-ok);
+    background: var(--color-ok-soft);
+    border: 1px solid var(--color-ok-border);
+    padding: 0.1rem 0.45rem;
+    border-radius: var(--radius-chip);
+    font-size: 0.71rem;
+  }
+
+  .enc-tag.enc-warn {
+    color: var(--color-warn);
+    background: var(--color-warn-soft);
+    border-color: var(--color-warn-border);
+  }
+
+  .notice {
+    margin: 0 1.375rem 1rem;
+    padding: 0.7rem 0.85rem;
+    border-radius: var(--radius-control);
+    display: flex;
+    align-items: flex-start;
+    gap: 0.55rem;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+  }
+
+  .notice-icon {
+    display: inline-flex;
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+
+  .notice ul {
+    margin: 0;
+    padding-left: 1rem;
+  }
+
+  .notice-danger {
+    background: var(--color-danger-soft);
+    border: 1px solid var(--color-danger-border);
+    color: var(--color-danger);
+  }
+
+  .notice-warn {
+    background: var(--color-warn-soft);
+    border: 1px solid var(--color-warn-border);
+    color: #92400e;
+  }
+
+  .download-bar {
+    margin: 0 1.375rem;
+    padding: 1rem 1.1rem;
+    border: 1px solid var(--color-ok-border);
+    border-radius: var(--radius-control);
+    background: var(--color-ok-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+  }
+
+  .download-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+
+  .dl-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-chip);
+    background: var(--color-ok);
+    color: #ffffff;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .dl-icon.is-zip {
+    background: var(--color-accent);
+  }
+
+  .dl-filename {
+    margin: 0;
+    font-size: 0.84375rem;
+    font-weight: 600;
+    color: var(--color-ink);
+    word-break: break-word;
+  }
+
+  .dl-sub {
+    margin: 0.15rem 0 0;
+    font-size: 0.76rem;
+    color: #065f46;
+  }
+
+  .dl-btn {
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .retention-bar {
+    margin: 0.65rem 1.375rem 1.15rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.72rem;
+    color: var(--color-ink-subtle);
+    flex-wrap: wrap;
+  }
+
+  .items-wrap {
+    border-top: 1px solid var(--color-border);
+  }
+
+  .items-head {
+    display: flex;
+    justify-content: space-between;
+    padding: 0.55rem 1.375rem;
+    background: var(--color-surface-subtle);
+    border-bottom: 1px solid var(--color-border);
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--color-ink-subtle);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .items-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .item-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.85rem 1.375rem;
+    border-bottom: 1px solid #eceff2;
+  }
+
+  .item-row:last-child {
+    border-bottom: 0;
+  }
+
+  .item-row.is-failed {
+    background: #fffafa;
+  }
+
+  .item-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.65rem;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .platform-icon {
+    color: var(--color-ink-muted);
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+
+  .item-text {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .item-title {
+    margin: 0;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: var(--color-ink);
+    word-break: break-word;
+  }
+
+  .item-progress {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    max-width: 320px;
+  }
+
+  .progress-track.thin {
+    height: 4px;
+  }
+
+  .item-pct {
+    font-size: 0.7rem;
+    color: var(--color-accent);
+    white-space: nowrap;
+  }
+
+  .item-warn {
+    margin: 0;
+    font-size: 0.75rem;
+    color: var(--color-warn);
+  }
+
+  .item-error {
+    margin: 0;
+    font-size: 0.75rem;
+    color: var(--color-danger);
+  }
+
+  .item-right {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    flex-shrink: 0;
+  }
+
+  .badge {
+    padding: 0.16rem 0.5rem;
+    border-radius: var(--radius-chip);
+    font-size: 0.72rem;
+    font-weight: 500;
+    border: 1px solid transparent;
+  }
+
+  .badge-ok {
+    background: var(--color-ok-soft);
+    color: var(--color-ok);
+    border-color: var(--color-ok-border);
+  }
+
+  .badge-accent {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+    border-color: var(--color-accent-border);
+  }
+
+  .badge-danger {
+    background: var(--color-danger-soft);
+    color: var(--color-danger);
+    border-color: var(--color-danger-border);
+  }
+
+  .badge-muted {
+    background: var(--color-surface-subtle);
+    color: var(--color-ink-subtle);
+    border-color: var(--color-border);
+  }
+
+  .meta-pill {
+    font-size: 0.7rem;
+    color: var(--color-ink-muted);
+    background: var(--color-surface-subtle);
+    border: 1px solid var(--color-border);
+    padding: 0.14rem 0.42rem;
+    border-radius: var(--radius-chip);
+  }
+
+  @media (max-width: 640px) {
+    .stepper {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      row-gap: 0.6rem;
+    }
+    .item-row {
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+    .item-right {
+      justify-content: flex-start;
+      padding-left: 1.55rem;
+    }
+    .dl-actions,
+    .dl-btn {
+      width: 100%;
+    }
+  }
+</style>

@@ -1,0 +1,29 @@
+# Build artifacts
+/target/
+/frontend/node_modules/
+/frontend/dist/
+/frontend/src/wasm/
+
+# Runtime / persistent data (must live outside repo)
+/data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.mp4
+*.mkv
+*.webm
+*.zip
+*.part
+*.tmp
+
+# Secrets & local env
+.env
+*.token
+*.key
+*.pem
+
+# IDE / OS / tool caches
+.DS_Store
+.vscode/
+.idea/
+.impeccable/

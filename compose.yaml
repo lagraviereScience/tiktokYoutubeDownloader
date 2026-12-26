@@ -1,0 +1,90 @@
+# TYDL — Portainer stack "media_youtube_tiktok_download"
+# Serves https://tydl.kouskous.stream through Traefik (no authentication middleware).
+# Image is built locally by scripts/deploy.sh (pull_policy: never).
+# Persistent runtime data: /home/mrjay/Desktop/apps/tiktokYoutubeDownloader -> /data.
+# GPU acceleration uses NVIDIA NVENC when available; for CPU-only hosts use compose.cpu.yaml.
+
+services:
+  tydl:
+    image: tydl:latest
+    container_name: tydl
+    pull_policy: never
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      - TYDL_BIND_ADDR=0.0.0.0:8080
+      - TYDL_DATA_DIR=/data
+      - TYDL_STATIC_DIR=/app/static
+      - TYDL_MAX_CONCURRENT_JOBS=3
+      - TYDL_MAX_QUEUED_JOBS=12
+      - TYDL_MAX_CONCURRENT_FFMPEG=2
+      - TYDL_MAX_LINKS_PER_REQUEST=25
+      - TYDL_MAX_PLAYLIST_ITEMS=30
+      - TYDL_MAX_TOTAL_ITEMS_PER_JOB=50
+      - TYDL_MAX_SOURCE_FILESIZE_MB=2048
+      - TYDL_JOB_TIMEOUT_SECONDS=1800
+      - TYDL_ITEM_TIMEOUT_SECONDS=600
+      - TYDL_MAX_DISK_USAGE_MB=8192
+      - TYDL_RATE_LIMIT_PER_MINUTE=12
+      - TYDL_RETENTION_MINUTES=60
+      - TYDL_MAX_RETENTION_MINUTES=240
+      - TYDL_CLEANUP_INTERVAL_SECONDS=60
+      - TYDL_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+      - TYDL_ENABLE_GPU=true
+      - TYDL_PREFER_INVIDIOUS=true
+      - TYDL_INVIDIOUS_INTERNAL_URL=http://invidious:3000
+      - TYDL_INVIDIOUS_PUBLIC_URL=https://youtube.kouskous.stream
+      - TYDL_INVIDIOUS_TIMEOUT_SECONDS=6
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=video
+      - RUST_LOG=tydl_server=info,tower_http=warn
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, video]
+    volumes:
+      - /home/mrjay/Desktop/apps/tiktokYoutubeDownloader:/data
+    networks:
+      - tydl_ingress
+      - invidious_ingress
+    mem_limit: 4096m
+    cpus: 4
+    pids_limit: 512
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "/app/tydl-server", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=tydl_ingress"
+      - "traefik.http.routers.tydl.rule=Host(`tydl.kouskous.stream`)"
+      - "traefik.http.routers.tydl.entrypoints=websecure"
+      - "traefik.http.routers.tydl.tls.certresolver=myresolver"
+      - "traefik.http.routers.tydl.service=tydl"
+      - "traefik.http.services.tydl.loadbalancer.server.port=8080"
+
+networks:
+  tydl_ingress:
+    external: true
+    name: tydl_ingress
+  invidious_ingress:
+    external: true
+    name: invidious_ingress

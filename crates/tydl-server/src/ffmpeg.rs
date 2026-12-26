@@ -1,0 +1,864 @@
+//! FFmpeg media probing, audio-first MP4 compression, NVENC -> CPU fallback,
+//! and strict post-encode file-size verification with retry tightening.
+//!
+//! Security: every `ffprobe` / `ffmpeg` invocation passes `-protocol_whitelist file,pipe`
+//! before `-i`, runs in its own process group, uses bounded waits, and never leaks
+//! internal paths or raw stderr to clients.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use tydl_core::{
+    compute_size_budget, mb_to_bytes, AudioStrategy, EncoderKind, QualityPreset, SizeBudget,
+};
+
+use crate::ytdlp::terminate_child;
+
+/// Probed properties of a downloaded source media file.
+#[derive(Debug, Clone)]
+pub struct MediaInfo {
+    pub duration_seconds: f64,
+    pub height: Option<u32>,
+    pub video_codec: Option<String>,
+    pub pix_fmt: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_bitrate_bps: Option<u64>,
+    pub has_audio: bool,
+    pub file_size_bytes: u64,
+}
+
+/// Parameters for a single transcode operation.
+pub struct TranscodeRequest<'a> {
+    pub ffmpeg_bin: &'a str,
+    pub input: &'a Path,
+    pub output: &'a Path,
+    pub work_dir: &'a Path,
+    pub info: &'a MediaInfo,
+    pub quality: QualityPreset,
+    pub max_size_mb: Option<f64>,
+    pub nvenc_available: bool,
+    pub timeout: Duration,
+}
+
+/// Summary returned after successfully producing a verified MP4 output.
+#[derive(Debug, Clone)]
+pub struct EncodeResult {
+    pub output_size_bytes: u64,
+    pub encoder_used: EncoderKind,
+    pub audio_strategy: AudioStrategy,
+    pub audio_bitrate_kbps: Option<u32>,
+    pub warning: Option<String>,
+}
+
+struct EncodePassSpec<'a> {
+    ffmpeg_bin: &'a str,
+    input: &'a Path,
+    output: &'a Path,
+    duration_seconds: f64,
+    target_height: Option<u32>,
+    quality: QualityPreset,
+    budget: Option<&'a SizeBudget>,
+    audio_strategy: AudioStrategy,
+    audio_bps: Option<u64>,
+    use_nvenc: bool,
+    two_pass: Option<(u8, &'a Path)>,
+    timeout: Duration,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    pix_fmt: Option<String>,
+    height: Option<u32>,
+    bit_rate: Option<String>,
+    duration: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+    size: Option<String>,
+}
+
+/// Probe a local media file with `ffprobe` (restricted to `file,pipe` protocols).
+pub async fn probe_media(
+    ffprobe_bin: &str,
+    input: &Path,
+    cancel: &CancellationToken,
+) -> Result<MediaInfo, String> {
+    let mut cmd = Command::new(ffprobe_bin);
+    set_process_group(&mut cmd);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(input)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        tracing::error!(error = %e, "failed to spawn ffprobe");
+        "Unable to inspect downloaded media file.".to_owned()
+    })?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Unable to read media probe output.".to_owned())?;
+
+    let read_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf).await;
+        buf
+    });
+
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            terminate_child(&mut child).await;
+            return Err("Cancelled".to_owned());
+        }
+        res = tokio::time::timeout(Duration::from_secs(30), child.wait()) => match res {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "ffprobe wait failed");
+                return Err("Unable to inspect downloaded media file.".to_owned());
+            }
+            Err(_) => {
+                terminate_child(&mut child).await;
+                return Err("Media inspection timed out.".to_owned());
+            }
+        }
+    };
+
+    if !status.success() {
+        return Err("Unable to inspect downloaded media file.".to_owned());
+    }
+
+    let stdout_bytes = read_task.await.unwrap_or_default();
+    let parsed: FfprobeOutput = serde_json::from_slice(&stdout_bytes)
+        .map_err(|_| "Invalid media probe output.".to_owned())?;
+
+    let mut video_codec = None;
+    let mut pix_fmt = None;
+    let mut height = None;
+    let mut audio_codec = None;
+    let mut audio_bitrate_bps = None;
+    let mut has_audio = false;
+    let mut duration_seconds = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.duration.as_deref())
+        .and_then(|d| d.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    for stream in parsed.streams {
+        match stream.codec_type.as_deref() {
+            Some("video") if video_codec.is_none() => {
+                video_codec = stream.codec_name;
+                pix_fmt = stream.pix_fmt;
+                height = stream.height;
+                if duration_seconds <= 0.0 {
+                    if let Some(d) = stream.duration.as_deref().and_then(|s| s.parse::<f64>().ok()) {
+                        duration_seconds = d;
+                    }
+                }
+            }
+            Some("audio") if !has_audio => {
+                has_audio = true;
+                audio_codec = stream.codec_name;
+                audio_bitrate_bps = stream.bit_rate.as_deref().and_then(|b| b.parse::<u64>().ok());
+            }
+            _ => {}
+        }
+    }
+
+    let file_size_bytes = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.size.as_deref())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(
+            tokio::fs::metadata(input)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0),
+        );
+
+    Ok(MediaInfo {
+        duration_seconds: if duration_seconds.is_finite() {
+            duration_seconds.max(1.0)
+        } else {
+            1.0
+        },
+        height,
+        video_codec,
+        pix_fmt,
+        audio_codec,
+        audio_bitrate_bps,
+        has_audio,
+        file_size_bytes,
+    })
+}
+
+/// Convert and compress input into a broadly compatible fast-start MP4.
+pub async fn transcode_to_mp4<F>(
+    req: &TranscodeRequest<'_>,
+    cancel: &CancellationToken,
+    mut on_progress: F,
+) -> Result<EncodeResult, String>
+where
+    F: FnMut(f32) + Send,
+{
+    let is_h264_yuv420 = req.info.video_codec.as_deref() == Some("h264")
+        && req.info.pix_fmt.as_deref() == Some("yuv420p");
+    let is_aac = req.info.audio_codec.as_deref() == Some("aac");
+    let hard_limit = req.max_size_mb.map(mb_to_bytes);
+    let fits_height = req.info.height.is_none_or(|h| h <= req.quality.max_height());
+    let fits_size = hard_limit.is_none_or(|limit| req.info.file_size_bytes <= limit);
+
+    // Fast path: stream-copy compatible H.264 yuv420p + AAC directly into fast-start MP4.
+    if is_h264_yuv420 && (!req.info.has_audio || is_aac) && fits_size && fits_height {
+        match remux_faststart(req.ffmpeg_bin, req.input, req.output, req.timeout, cancel).await {
+            Ok(()) => {
+                let actual = file_len(req.output).await;
+                if actual > 0 && hard_limit.is_none_or(|limit| actual <= limit) {
+                    on_progress(100.0);
+                    return Ok(EncodeResult {
+                        output_size_bytes: actual,
+                        encoder_used: EncoderKind::StreamCopy,
+                        audio_strategy: AudioStrategy::Copy,
+                        audio_bitrate_kbps: req.info.audio_bitrate_bps.map(|b| (b / 1000) as u32),
+                        warning: None,
+                    });
+                }
+                let _ = tokio::fs::remove_file(req.output).await;
+            }
+            Err(e) if e == "Cancelled" || e.contains("timed out") => return Err(e),
+            Err(_) => {
+                let _ = tokio::fs::remove_file(req.output).await;
+            }
+        }
+    }
+
+    if let Some(limit_mb) = req.max_size_mb {
+        return transcode_size_constrained(req, limit_mb, cancel, &mut on_progress).await;
+    }
+
+    let target_height = target_scale_height(req.info.height, req.quality.max_height());
+    let (audio_strategy, audio_bps) = choose_unconstrained_audio(req.info, req.quality);
+    let encoder = encode_unconstrained_with_fallback(
+        req,
+        target_height,
+        audio_strategy,
+        audio_bps,
+        cancel,
+        &mut on_progress,
+    )
+    .await?;
+
+    let actual = file_len(req.output).await;
+    if actual == 0 {
+        return Err("Encoded MP4 file is empty.".to_owned());
+    }
+    on_progress(100.0);
+    Ok(EncodeResult {
+        output_size_bytes: actual,
+        encoder_used: encoder,
+        audio_strategy,
+        audio_bitrate_kbps: audio_bps.map(|b| (b / 1000) as u32),
+        warning: (encoder == EncoderKind::CpuFallback).then(|| {
+            "GPU encoding was unavailable for this video; automatically switched to CPU libx264."
+                .to_owned()
+        }),
+    })
+}
+
+async fn transcode_size_constrained<F>(
+    req: &TranscodeRequest<'_>,
+    limit_mb: f64,
+    cancel: &CancellationToken,
+    on_progress: &mut F,
+) -> Result<EncodeResult, String>
+where
+    F: FnMut(f32) + Send,
+{
+    let limit_bytes = mb_to_bytes(limit_mb);
+    let is_aac = req.info.audio_codec.as_deref() == Some("aac");
+    let mut safety_factor = 0.94;
+    let mut warnings = Vec::new();
+    let mut use_nvenc = req.nvenc_available;
+    let mut cpu_fell_back = false;
+    let passlog_prefix = req.work_dir.join("tydl_passlog");
+    let deadline = tokio::time::Instant::now() + req.timeout;
+
+    for attempt in 1..=4 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            cleanup_passlogs(&passlog_prefix).await;
+            return Err("Video compression timed out.".to_owned());
+        }
+
+        let budget = compute_size_budget(
+            limit_mb,
+            req.info.duration_seconds,
+            req.quality,
+            req.info.audio_bitrate_bps,
+            safety_factor,
+        );
+        if !budget.feasible {
+            cleanup_passlogs(&passlog_prefix).await;
+            return Err(budget.infeasibility_reason.unwrap_or_else(|| {
+                "Requested maximum file size is too small for this video.".to_owned()
+            }));
+        }
+
+        if attempt == 1 {
+            if let Some(w) = &budget.warning {
+                warnings.push(w.clone());
+            }
+        }
+
+        let (audio_strategy, audio_bps) = if !req.info.has_audio {
+            (AudioStrategy::Copy, None)
+        } else if is_aac
+            && req
+                .info
+                .audio_bitrate_bps
+                .is_some_and(|src| src <= budget.audio_bps)
+        {
+            (AudioStrategy::Copy, req.info.audio_bitrate_bps)
+        } else {
+            (AudioStrategy::TranscodeAac, Some(budget.audio_bps))
+        };
+
+        let target_height = target_scale_height(req.info.height, budget.max_height_hint);
+
+        let encoder_res = if use_nvenc && attempt == 1 {
+            let spec = EncodePassSpec {
+                ffmpeg_bin: req.ffmpeg_bin,
+                input: req.input,
+                output: req.output,
+                duration_seconds: req.info.duration_seconds,
+                target_height,
+                quality: req.quality,
+                budget: Some(&budget),
+                audio_strategy,
+                audio_bps,
+                use_nvenc: true,
+                two_pass: None,
+                timeout: remaining,
+            };
+            match run_ffmpeg_encode(&spec, cancel, on_progress).await {
+                Ok(()) => Ok(EncoderKind::Nvenc),
+                Err(e) if e == "Cancelled" => Err(e),
+                Err(_) => {
+                    tracing::warn!("NVENC runtime encode failed; falling back to CPU libx264 2-pass");
+                    use_nvenc = false;
+                    cpu_fell_back = true;
+                    warnings.push(
+                        "GPU encoding failed; automatically fell back to CPU libx264.".to_owned(),
+                    );
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    run_cpu_two_pass(
+                        req,
+                        &passlog_prefix,
+                        target_height,
+                        &budget,
+                        audio_strategy,
+                        audio_bps,
+                        rem,
+                        cancel,
+                        on_progress,
+                    )
+                    .await
+                    .map(|()| EncoderKind::CpuFallback)
+                }
+            }
+        } else {
+            use_nvenc = false;
+            run_cpu_two_pass(
+                req,
+                &passlog_prefix,
+                target_height,
+                &budget,
+                audio_strategy,
+                audio_bps,
+                remaining,
+                cancel,
+                on_progress,
+            )
+            .await
+            .map(|()| {
+                if cpu_fell_back {
+                    EncoderKind::CpuFallback
+                } else {
+                    EncoderKind::Cpu
+                }
+            })
+        };
+
+        let encoder_used = match encoder_res {
+            Ok(enc) => enc,
+            Err(e) => {
+                cleanup_passlogs(&passlog_prefix).await;
+                return Err(e);
+            }
+        };
+
+        let actual = file_len(req.output).await;
+        if actual == 0 {
+            cleanup_passlogs(&passlog_prefix).await;
+            return Err("Encoded MP4 file was empty.".to_owned());
+        }
+        if actual <= limit_bytes {
+            cleanup_passlogs(&passlog_prefix).await;
+            on_progress(100.0);
+            return Ok(EncodeResult {
+                output_size_bytes: actual,
+                encoder_used,
+                audio_strategy,
+                audio_bitrate_kbps: audio_bps.map(|b| (b / 1000) as u32),
+                warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+            });
+        }
+
+        let overshoot_ratio = (limit_bytes as f64) / (actual as f64);
+        safety_factor = (safety_factor * overshoot_ratio * 0.92).clamp(0.45, 0.92);
+        tracing::info!(
+            attempt,
+            actual_bytes = actual,
+            limit_bytes,
+            new_safety = safety_factor,
+            "encoded file exceeded max size; retrying with tightened bitrate"
+        );
+        warnings.push(format!(
+            "Output exceeded {limit_mb:.1} MB on pass {attempt}; re-encoded with tighter bitrate."
+        ));
+    }
+
+    cleanup_passlogs(&passlog_prefix).await;
+    Err(format!(
+        "Could not strictly satisfy the {limit_mb:.2} MB limit after multiple passes while keeping minimum audio quality."
+    ))
+}
+
+async fn encode_unconstrained_with_fallback<F>(
+    req: &TranscodeRequest<'_>,
+    target_height: Option<u32>,
+    audio_strategy: AudioStrategy,
+    audio_bps: Option<u64>,
+    cancel: &CancellationToken,
+    on_progress: &mut F,
+) -> Result<EncoderKind, String>
+where
+    F: FnMut(f32) + Send,
+{
+    if req.nvenc_available {
+        let nv_spec = EncodePassSpec {
+            ffmpeg_bin: req.ffmpeg_bin,
+            input: req.input,
+            output: req.output,
+            duration_seconds: req.info.duration_seconds,
+            target_height,
+            quality: req.quality,
+            budget: None,
+            audio_strategy,
+            audio_bps,
+            use_nvenc: true,
+            two_pass: None,
+            timeout: req.timeout,
+        };
+        match run_ffmpeg_encode(&nv_spec, cancel, on_progress).await {
+            Ok(()) => return Ok(EncoderKind::Nvenc),
+            Err(e) if e == "Cancelled" => return Err(e),
+            Err(_) => {
+                tracing::warn!("NVENC encode failed at runtime; falling back to CPU libx264");
+                let cpu_spec = EncodePassSpec {
+                    use_nvenc: false,
+                    ..nv_spec
+                };
+                run_ffmpeg_encode(&cpu_spec, cancel, on_progress).await?;
+                return Ok(EncoderKind::CpuFallback);
+            }
+        }
+    }
+
+    let cpu_spec = EncodePassSpec {
+        ffmpeg_bin: req.ffmpeg_bin,
+        input: req.input,
+        output: req.output,
+        duration_seconds: req.info.duration_seconds,
+        target_height,
+        quality: req.quality,
+        budget: None,
+        audio_strategy,
+        audio_bps,
+        use_nvenc: false,
+        two_pass: None,
+        timeout: req.timeout,
+    };
+    run_ffmpeg_encode(&cpu_spec, cancel, on_progress).await?;
+    Ok(EncoderKind::Cpu)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cpu_two_pass<F>(
+    req: &TranscodeRequest<'_>,
+    passlog_prefix: &Path,
+    target_height: Option<u32>,
+    budget: &SizeBudget,
+    audio_strategy: AudioStrategy,
+    audio_bps: Option<u64>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(f32) + Send,
+{
+    let pass1 = EncodePassSpec {
+        ffmpeg_bin: req.ffmpeg_bin,
+        input: req.input,
+        output: req.output,
+        duration_seconds: req.info.duration_seconds,
+        target_height,
+        quality: req.quality,
+        budget: Some(budget),
+        audio_strategy,
+        audio_bps,
+        use_nvenc: false,
+        two_pass: Some((1, passlog_prefix)),
+        timeout,
+    };
+    run_ffmpeg_encode(&pass1, cancel, &mut |p| on_progress(p * 0.45)).await?;
+
+    let pass2 = EncodePassSpec {
+        two_pass: Some((2, passlog_prefix)),
+        ..pass1
+    };
+    run_ffmpeg_encode(&pass2, cancel, &mut |p| on_progress(45.0 + p * 0.54)).await
+}
+
+async fn remux_faststart(
+    ffmpeg_bin: &str,
+    input: &Path,
+    output: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg_bin);
+    set_process_group(&mut cmd);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+    ])
+    .arg(input)
+    .args(["-map", "0:V:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"])
+    .arg(output)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|_| "Remux failed.".to_owned())?;
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            terminate_child(&mut child).await;
+            return Err("Cancelled".to_owned());
+        }
+        r = tokio::time::timeout(timeout, child.wait()) => match r {
+            Ok(Ok(s)) => s,
+            Ok(Err(_)) => return Err("Remux failed.".to_owned()),
+            Err(_) => {
+                terminate_child(&mut child).await;
+                return Err("Video remux timed out.".to_owned());
+            }
+        }
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Remux failed.".to_owned())
+    }
+}
+
+async fn run_ffmpeg_encode<F>(
+    spec: &EncodePassSpec<'_>,
+    cancel: &CancellationToken,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(f32) + Send,
+{
+    let mut cmd = Command::new(spec.ffmpeg_bin);
+    set_process_group(&mut cmd);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+    ])
+    .arg(spec.input)
+    .args(["-map", "0:V:0"]);
+
+    let is_pass_one = spec.two_pass.is_some_and(|(p, _)| p == 1);
+    if is_pass_one {
+        cmd.arg("-an");
+    } else {
+        cmd.args(["-map", "0:a:0?"]);
+    }
+
+    // Always ensure even dimensions for H.264 yuv420p and never upscale above source height.
+    let vf = match spec.target_height {
+        Some(h) => {
+            let even_h = (h / 2).max(1) * 2;
+            format!("scale=trunc(iw/2)*2:'min(trunc(ih/2)*2,{even_h})'")
+        }
+        None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_owned(),
+    };
+    cmd.args(["-vf", &vf, "-pix_fmt", "yuv420p"]);
+
+    apply_video_codec_args(&mut cmd, spec);
+
+    if let Some((pass, log_prefix)) = spec.two_pass {
+        cmd.args(["-pass", &pass.to_string(), "-passlogfile"])
+            .arg(log_prefix);
+    }
+
+    if is_pass_one {
+        cmd.args(["-f", "null", "-", "-progress", "pipe:1", "-nostats"]);
+    } else {
+        apply_audio_codec_args(&mut cmd, spec.audio_strategy, spec.audio_bps, spec.quality);
+        cmd.args(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"])
+            .arg(spec.output);
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        tracing::error!(error = %e, "failed to spawn ffmpeg");
+        "Video encoder failed to start.".to_owned()
+    })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture encoder progress stream.".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture encoder diagnostics.".to_owned())?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        while lines.len() < 20 {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => lines.push(String::from_utf8_lossy(&buf).into_owned()),
+            }
+        }
+        lines.join(" ")
+    });
+
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
+    let total_us = (spec.duration_seconds * 1_000_000.0).max(1.0);
+    let deadline = tokio::time::sleep(spec.timeout);
+    tokio::pin!(deadline);
+
+    let mut stdout_open = true;
+    let status = loop {
+        if stdout_open {
+            line_buf.clear();
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    terminate_child(&mut child).await;
+                    return Err("Cancelled".to_owned());
+                }
+                _ = &mut deadline => {
+                    terminate_child(&mut child).await;
+                    return Err("Video compression timed out.".to_owned());
+                }
+                read_res = stdout_reader.read_until(b'\n', &mut line_buf) => match read_res {
+                    Ok(0) | Err(_) => stdout_open = false,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&line_buf);
+                        if let Some(us_str) = line.strip_prefix("out_time_us=") {
+                            if let Ok(us) = us_str.trim().parse::<f64>() {
+                                if us.is_finite() && us >= 0.0 {
+                                    on_progress(((us / total_us) * 100.0).clamp(0.0, 99.0) as f32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    terminate_child(&mut child).await;
+                    return Err("Cancelled".to_owned());
+                }
+                _ = &mut deadline => {
+                    terminate_child(&mut child).await;
+                    return Err("Video compression timed out.".to_owned());
+                }
+                wait_res = child.wait() => {
+                    break wait_res.map_err(|e| {
+                        tracing::error!(error = %e, "ffmpeg wait failed");
+                        "Video encoder exited unexpectedly.".to_owned()
+                    })?;
+                }
+            }
+        }
+    };
+
+    let err_msg = stderr_task.await.unwrap_or_default();
+    if !status.success() {
+        tracing::warn!(exit = ?status.code(), detail = %err_msg.chars().take(400).collect::<String>(), "ffmpeg encode failed");
+        return Err("FFmpeg encoding failed.".to_owned());
+    }
+    Ok(())
+}
+
+fn apply_video_codec_args(cmd: &mut Command, spec: &EncodePassSpec<'_>) {
+    if spec.use_nvenc {
+        cmd.args(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr"]);
+        if let Some(b) = spec.budget {
+            let vkbps = (b.video_bps / 1000).max(60);
+            let max_kbps = ((vkbps as f64) * 1.10).ceil() as u64;
+            let buf_kbps = vkbps.saturating_mul(2);
+            cmd.args([
+                "-b:v",
+                &format!("{vkbps}k"),
+                "-maxrate",
+                &format!("{max_kbps}k"),
+                "-bufsize",
+                &format!("{buf_kbps}k"),
+            ]);
+        } else {
+            cmd.args(["-cq", &spec.quality.nvenc_cq().to_string(), "-b:v", "0"]);
+        }
+    } else {
+        cmd.args(["-c:v", "libx264", "-preset", "medium"]);
+        if let Some(b) = spec.budget {
+            let vkbps = (b.video_bps / 1000).max(60);
+            let max_kbps = ((vkbps as f64) * 1.10).ceil() as u64;
+            let buf_kbps = vkbps.saturating_mul(2);
+            cmd.args([
+                "-b:v",
+                &format!("{vkbps}k"),
+                "-maxrate",
+                &format!("{max_kbps}k"),
+                "-bufsize",
+                &format!("{buf_kbps}k"),
+            ]);
+        } else {
+            cmd.args(["-crf", &spec.quality.x264_crf().to_string()]);
+        }
+    }
+}
+
+fn apply_audio_codec_args(
+    cmd: &mut Command,
+    strategy: AudioStrategy,
+    audio_bps: Option<u64>,
+    quality: QualityPreset,
+) {
+    match (strategy, audio_bps) {
+        (AudioStrategy::Copy, _) => {
+            cmd.args(["-c:a", "copy"]);
+        }
+        (AudioStrategy::TranscodeAac, Some(bps)) => {
+            let akbps = (bps / 1000).max(48);
+            cmd.args(["-c:a", "aac", "-b:a", &format!("{akbps}k")]);
+        }
+        (AudioStrategy::TranscodeAac, None) => {
+            let akbps = (quality.target_audio_bps() / 1000).max(128);
+            cmd.args(["-c:a", "aac", "-b:a", &format!("{akbps}k")]);
+        }
+    }
+}
+
+fn set_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    // SAFETY: `libc::setpgid(0, 0)` is async-signal-safe per POSIX and places the spawned
+    // child into its own process group so `terminate_child` can stop it cleanly.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn choose_unconstrained_audio(info: &MediaInfo, quality: QualityPreset) -> (AudioStrategy, Option<u64>) {
+    if !info.has_audio {
+        return (AudioStrategy::Copy, None);
+    }
+    if info.audio_codec.as_deref() == Some("aac") {
+        return (AudioStrategy::Copy, info.audio_bitrate_bps);
+    }
+    let target = info
+        .audio_bitrate_bps
+        .map(|src| src.max(quality.target_audio_bps()).min(256_000))
+        .unwrap_or_else(|| quality.target_audio_bps());
+    (AudioStrategy::TranscodeAac, Some(target))
+}
+
+fn target_scale_height(source_height: Option<u32>, cap: u32) -> Option<u32> {
+    match source_height {
+        Some(h) if h > cap => Some(cap),
+        Some(_) => None,
+        None => Some(cap),
+    }
+}
+
+async fn file_len(path: &Path) -> u64 {
+    tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0)
+}
+
+async fn cleanup_passlogs(prefix: &Path) {
+    let base = prefix.to_string_lossy();
+    for suffix in ["-0.log", "-0.log.mbtree"] {
+        let _ = tokio::fs::remove_file(format!("{base}{suffix}")).await;
+    }
+}
