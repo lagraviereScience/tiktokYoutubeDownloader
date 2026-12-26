@@ -11,6 +11,7 @@ use crate::capabilities::MediaCapabilities;
 use crate::config::AppConfig;
 use crate::db::{Database, JobRecord};
 use crate::invidious::InvidiousClient;
+use crate::scheduler::Scheduler;
 use crate::security::RateLimiter;
 
 /// Shared state injected into Axum handlers and background workers.
@@ -22,7 +23,7 @@ pub struct AppState {
     pub capabilities: Arc<RwLock<MediaCapabilities>>,
     pub job_semaphore: Arc<Semaphore>,
     pub queue_semaphore: Arc<Semaphore>,
-    pub ffmpeg_semaphore: Arc<Semaphore>,
+    pub scheduler: Scheduler,
     pub sse_semaphore: Arc<Semaphore>,
     pub rate_limiter: Arc<RateLimiter>,
     pub cancel_tokens: Arc<Mutex<HashMap<String, (CancellationToken, Arc<AtomicBool>)>>>,
@@ -35,7 +36,11 @@ impl AppState {
     pub fn new(config: AppConfig, db: Database, capabilities: MediaCapabilities) -> Self {
         let max_jobs = config.max_concurrent_jobs;
         let max_queued = config.max_queued_jobs.saturating_add(max_jobs);
-        let max_ffmpeg = config.max_concurrent_ffmpeg;
+        let scheduler = Scheduler::new(
+            config.max_parallel_downloads,
+            config.max_parallel_gpu_encodings,
+            config.max_parallel_cpu_encodings,
+        );
         let max_sse = config.max_sse_connections;
         let rate = config.rate_limit_per_minute;
         let invidious = InvidiousClient::new(&config);
@@ -47,7 +52,7 @@ impl AppState {
             capabilities: Arc::new(RwLock::new(capabilities)),
             job_semaphore: Arc::new(Semaphore::new(max_jobs)),
             queue_semaphore: Arc::new(Semaphore::new(max_queued)),
-            ffmpeg_semaphore: Arc::new(Semaphore::new(max_ffmpeg)),
+            scheduler,
             sse_semaphore: Arc::new(Semaphore::new(max_sse)),
             rate_limiter: Arc::new(RateLimiter::per_minute(rate)),
             cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
@@ -173,7 +178,7 @@ impl Drop for DownloadStreamGuard {
     }
 }
 
-fn lock_unpoison<'a, T>(m: &'a Mutex<T>, name: &str) -> std::sync::MutexGuard<'a, T> {
+pub(crate) fn lock_unpoison<'a, T>(m: &'a Mutex<T>, name: &str) -> std::sync::MutexGuard<'a, T> {
     match m.lock() {
         Ok(g) => g,
         Err(poisoned) => {

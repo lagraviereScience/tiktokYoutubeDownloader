@@ -10,6 +10,7 @@ mod ffmpeg;
 mod invidious;
 mod jobs;
 mod retention;
+mod scheduler;
 mod security;
 mod state;
 mod ytdlp;
@@ -96,6 +97,14 @@ async fn run() -> Result<(), String> {
     let caps = probe_capabilities(&config).await;
     let bind_addr = config.bind_addr;
     let static_dir = config.static_dir.clone();
+    tracing::info!(
+        max_parallel_downloads = config.max_parallel_downloads,
+        max_parallel_gpu_encodings = config.max_parallel_gpu_encodings,
+        max_parallel_cpu_encodings = config.max_parallel_cpu_encodings,
+        max_concurrent_jobs = config.max_concurrent_jobs,
+        nvenc_available = caps.nvenc_available,
+        "initialized processing concurrency scheduler"
+    );
     let state = AppState::new(config, db, caps);
 
     let shutdown = CancellationToken::new();

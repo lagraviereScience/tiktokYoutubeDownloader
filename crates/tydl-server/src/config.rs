@@ -12,7 +12,9 @@ pub struct AppConfig {
     pub static_dir: PathBuf,
     pub max_concurrent_jobs: usize,
     pub max_queued_jobs: usize,
-    pub max_concurrent_ffmpeg: usize,
+    pub max_parallel_downloads: usize,
+    pub max_parallel_gpu_encodings: usize,
+    pub max_parallel_cpu_encodings: usize,
     pub max_links_per_request: usize,
     pub max_playlist_items: usize,
     pub max_total_items_per_job: usize,
@@ -150,7 +152,9 @@ impl AppConfig {
             static_dir: PathBuf::from(env_string("TYDL_STATIC_DIR", "/app/static")),
             max_concurrent_jobs: env_usize("TYDL_MAX_CONCURRENT_JOBS", 3).clamp(1, 32),
             max_queued_jobs: env_usize("TYDL_MAX_QUEUED_JOBS", 12).clamp(1, 100),
-            max_concurrent_ffmpeg: env_usize("TYDL_MAX_CONCURRENT_FFMPEG", 2).clamp(1, 16),
+            max_parallel_downloads: env_positive_usize("MAX_PARALLEL_DOWNLOADS", 10, 64),
+            max_parallel_gpu_encodings: env_positive_usize("MAX_PARALLEL_GPU_ENCODINGS", 4, 32),
+            max_parallel_cpu_encodings: env_positive_usize("MAX_PARALLEL_CPU_ENCODINGS", 3, 32),
             max_links_per_request: env_usize("TYDL_MAX_LINKS_PER_REQUEST", tydl_core::DEFAULT_MAX_LINKS)
                 .clamp(1, 100),
             max_playlist_items: env_usize("TYDL_MAX_PLAYLIST_ITEMS", 30).clamp(1, 200),
@@ -211,6 +215,52 @@ fn env_opt_string(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn env_positive_usize(key: &str, default: usize, max: usize) -> usize {
+    parse_positive_usize_value(env::var(key).ok().as_deref(), key, default, max)
+}
+
+fn parse_positive_usize_value(
+    raw: Option<&str>,
+    key: &str,
+    default: usize,
+    max: usize,
+) -> usize {
+    let Some(raw) = raw else {
+        return default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default;
+    }
+    match trimmed.parse::<usize>() {
+        Ok(0) => {
+            tracing::warn!(
+                var = key,
+                default,
+                "concurrency limit must be >= 1; falling back to default"
+            );
+            default
+        }
+        Ok(n) if n > max => {
+            tracing::warn!(
+                var = key,
+                clamped = max,
+                "concurrency limit exceeds safety ceiling; clamping"
+            );
+            max
+        }
+        Ok(n) => n,
+        Err(_) => {
+            tracing::warn!(
+                var = key,
+                default,
+                "invalid positive integer environment variable; falling back to default"
+            );
+            default
+        }
+    }
+}
+
 fn env_usize(key: &str, default: usize) -> usize {
     parse_env(key, default)
 }
@@ -252,5 +302,38 @@ fn env_bool(key: &str, default: bool) -> bool {
         Some("1" | "true" | "yes" | "on") => true,
         Some("0" | "false" | "no" | "off") => false,
         _ => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrency_env_validation_handles_missing_invalid_zero_negative_and_ceiling() {
+        assert_eq!(parse_positive_usize_value(None, "MAX_PARALLEL_DOWNLOADS", 10, 64), 10);
+        assert_eq!(parse_positive_usize_value(Some(""), "MAX_PARALLEL_DOWNLOADS", 10, 64), 10);
+        assert_eq!(parse_positive_usize_value(Some("  "), "MAX_PARALLEL_GPU_ENCODINGS", 4, 32), 4);
+        assert_eq!(parse_positive_usize_value(Some("0"), "MAX_PARALLEL_GPU_ENCODINGS", 4, 32), 4);
+        assert_eq!(parse_positive_usize_value(Some("+0"), "MAX_PARALLEL_GPU_ENCODINGS", 4, 32), 4);
+        assert_eq!(parse_positive_usize_value(Some("-3"), "MAX_PARALLEL_CPU_ENCODINGS", 3, 32), 3);
+        assert_eq!(parse_positive_usize_value(Some("abc"), "MAX_PARALLEL_CPU_ENCODINGS", 3, 32), 3);
+        assert_eq!(parse_positive_usize_value(Some("12.5"), "MAX_PARALLEL_DOWNLOADS", 10, 64), 10);
+        assert_eq!(parse_positive_usize_value(Some("10x"), "MAX_PARALLEL_DOWNLOADS", 10, 64), 10);
+        assert_eq!(
+            parse_positive_usize_value(
+                Some("99999999999999999999999999999999"),
+                "MAX_PARALLEL_DOWNLOADS",
+                10,
+                64
+            ),
+            10
+        );
+        assert_eq!(parse_positive_usize_value(Some(" 12 "), "MAX_PARALLEL_DOWNLOADS", 10, 64), 12);
+        assert_eq!(parse_positive_usize_value(Some("1"), "MAX_PARALLEL_DOWNLOADS", 10, 64), 1);
+        assert_eq!(parse_positive_usize_value(Some("64"), "MAX_PARALLEL_DOWNLOADS", 10, 64), 64);
+        assert_eq!(parse_positive_usize_value(Some("65"), "MAX_PARALLEL_DOWNLOADS", 10, 64), 64);
+        assert_eq!(parse_positive_usize_value(Some("32"), "MAX_PARALLEL_CPU_ENCODINGS", 3, 32), 32);
+        assert_eq!(parse_positive_usize_value(Some("33"), "MAX_PARALLEL_CPU_ENCODINGS", 3, 32), 32);
     }
 }

@@ -17,6 +17,7 @@ use tydl_core::{
     compute_size_budget, mb_to_bytes, AudioStrategy, EncoderKind, QualityPreset, SizeBudget,
 };
 
+use crate::scheduler::Scheduler;
 use crate::ytdlp::terminate_child;
 
 /// Probed properties of a downloaded source media file.
@@ -130,7 +131,8 @@ pub async fn probe_media(
     let read_task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf).await;
+        let _ = (&mut stdout).take(2 * 1024 * 1024).read_to_end(&mut buf).await;
+        let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
         buf
     });
 
@@ -194,17 +196,18 @@ pub async fn probe_media(
         }
     }
 
-    let file_size_bytes = parsed
+    let file_size_bytes = match parsed
         .format
         .as_ref()
         .and_then(|f| f.size.as_deref())
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(
-            tokio::fs::metadata(input)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0),
-        );
+    {
+        Some(n) => n,
+        None => tokio::fs::metadata(input)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0),
+    };
 
     Ok(MediaInfo {
         duration_seconds: if duration_seconds.is_finite() {
@@ -223,8 +226,13 @@ pub async fn probe_media(
 }
 
 /// Convert and compress input into a broadly compatible fast-start MP4.
+///
+/// Stream-copy remuxes run without consuming a GPU/CPU encoding slot.
+/// Transcodes acquire permits via [`Scheduler`] and always release a failed GPU
+/// permit before requesting a CPU fallback slot.
 pub async fn transcode_to_mp4<F>(
     req: &TranscodeRequest<'_>,
+    scheduler: &Scheduler,
     cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<EncodeResult, String>
@@ -240,6 +248,7 @@ where
 
     // Fast path: stream-copy compatible H.264 yuv420p + AAC directly into fast-start MP4.
     if is_h264_yuv420 && (!req.info.has_audio || is_aac) && fits_size && fits_height {
+        let _io_permit = scheduler.acquire_media_io(cancel).await?;
         match remux_faststart(req.ffmpeg_bin, req.input, req.output, req.timeout, cancel).await {
             Ok(()) => {
                 let actual = file_len(req.output).await;
@@ -263,13 +272,15 @@ where
     }
 
     if let Some(limit_mb) = req.max_size_mb {
-        return transcode_size_constrained(req, limit_mb, cancel, &mut on_progress).await;
+        return transcode_size_constrained(req, scheduler, limit_mb, cancel, &mut on_progress)
+            .await;
     }
 
     let target_height = target_scale_height(req.info.height, req.quality.max_height());
     let (audio_strategy, audio_bps) = choose_unconstrained_audio(req.info, req.quality);
     let encoder = encode_unconstrained_with_fallback(
         req,
+        scheduler,
         target_height,
         audio_strategy,
         audio_bps,
@@ -289,14 +300,14 @@ where
         audio_strategy,
         audio_bitrate_kbps: audio_bps.map(|b| (b / 1000) as u32),
         warning: (encoder == EncoderKind::CpuFallback).then(|| {
-            "GPU encoding was unavailable for this video; automatically switched to CPU libx264."
-                .to_owned()
+            "GPU encoding failed for this video; automatically switched to CPU libx264.".to_owned()
         }),
     })
 }
 
 async fn transcode_size_constrained<F>(
     req: &TranscodeRequest<'_>,
+    scheduler: &Scheduler,
     limit_mb: f64,
     cancel: &CancellationToken,
     on_progress: &mut F,
@@ -308,10 +319,11 @@ where
     let is_aac = req.info.audio_codec.as_deref() == Some("aac");
     let mut safety_factor = 0.94;
     let mut warnings = Vec::new();
-    let mut use_nvenc = req.nvenc_available;
     let mut cpu_fell_back = false;
     let passlog_prefix = req.work_dir.join("tydl_passlog");
     let deadline = tokio::time::Instant::now() + req.timeout;
+
+    let mut permit = Some(scheduler.acquire_encoder(req.nvenc_available, cancel).await?);
 
     for attempt in 1..=4 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -354,8 +366,9 @@ where
         };
 
         let target_height = target_scale_height(req.info.height, budget.max_height_hint);
+        let holding_gpu = permit.as_ref().is_some_and(|p| p.is_gpu());
 
-        let encoder_res = if use_nvenc && attempt == 1 {
+        let encoder_res = if holding_gpu && attempt == 1 {
             let spec = EncodePassSpec {
                 ffmpeg_bin: req.ffmpeg_bin,
                 input: req.input,
@@ -372,16 +385,40 @@ where
             };
             match run_ffmpeg_encode(&spec, cancel, on_progress).await {
                 Ok(()) => Ok(EncoderKind::Nvenc),
-                Err(e) if e == "Cancelled" => Err(e),
+                Err(e) if e == "Cancelled" || e.contains("timed out") => Err(e),
                 Err(_) => {
-                    tracing::warn!("NVENC runtime encode failed; falling back to CPU libx264 2-pass");
-                    use_nvenc = false;
+                    // Consume and release GPU slot strictly BEFORE acquiring a CPU fallback slot.
+                    let gpu_permit = permit.take();
                     cpu_fell_back = true;
                     warnings.push(
                         "GPU encoding failed; automatically fell back to CPU libx264.".to_owned(),
                     );
+                    let rem_for_wait =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem_for_wait.is_zero() {
+                        cleanup_passlogs(&passlog_prefix).await;
+                        return Err("Video compression timed out.".to_owned());
+                    }
+                    let wait_res = tokio::time::timeout(rem_for_wait, async {
+                        match gpu_permit {
+                            Some(p) => scheduler.transition_to_cpu_fallback(p, cancel).await,
+                            None => scheduler.acquire_cpu(cancel).await,
+                        }
+                    })
+                    .await;
+                    let cpu_permit = match wait_res {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => {
+                            cleanup_passlogs(&passlog_prefix).await;
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            cleanup_passlogs(&passlog_prefix).await;
+                            return Err("Video compression timed out.".to_owned());
+                        }
+                    };
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    run_cpu_two_pass(
+                    let res = run_cpu_two_pass(
                         req,
                         &passlog_prefix,
                         target_height,
@@ -393,11 +430,41 @@ where
                         on_progress,
                     )
                     .await
-                    .map(|()| EncoderKind::CpuFallback)
+                    .map(|()| EncoderKind::CpuFallback);
+                    permit = Some(cpu_permit);
+                    res
                 }
             }
         } else {
-            use_nvenc = false;
+            // If pass 1 succeeded on GPU but exceeded the size cap, drop GPU slot before CPU 2-pass.
+            if holding_gpu {
+                let rem_for_wait =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem_for_wait.is_zero() {
+                    cleanup_passlogs(&passlog_prefix).await;
+                    return Err("Video compression timed out.".to_owned());
+                }
+                let wait_res = tokio::time::timeout(rem_for_wait, async {
+                    match permit.take() {
+                        Some(p) => scheduler.transition_to_cpu_retry(p, cancel).await,
+                        None => scheduler.acquire_cpu(cancel).await,
+                    }
+                })
+                .await;
+                let cpu_permit = match wait_res {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(e)) => {
+                        cleanup_passlogs(&passlog_prefix).await;
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        cleanup_passlogs(&passlog_prefix).await;
+                        return Err("Video compression timed out.".to_owned());
+                    }
+                };
+                permit = Some(cpu_permit);
+            }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             run_cpu_two_pass(
                 req,
                 &passlog_prefix,
@@ -405,7 +472,7 @@ where
                 &budget,
                 audio_strategy,
                 audio_bps,
-                remaining,
+                rem,
                 cancel,
                 on_progress,
             )
@@ -466,6 +533,7 @@ where
 
 async fn encode_unconstrained_with_fallback<F>(
     req: &TranscodeRequest<'_>,
+    scheduler: &Scheduler,
     target_height: Option<u32>,
     audio_strategy: AudioStrategy,
     audio_bps: Option<u64>,
@@ -475,7 +543,9 @@ async fn encode_unconstrained_with_fallback<F>(
 where
     F: FnMut(f32) + Send,
 {
-    if req.nvenc_available {
+    let deadline = tokio::time::Instant::now() + req.timeout;
+    let permit = scheduler.acquire_encoder(req.nvenc_available, cancel).await?;
+    if permit.is_gpu() {
         let nv_spec = EncodePassSpec {
             ffmpeg_bin: req.ffmpeg_bin,
             input: req.input,
@@ -492,11 +562,27 @@ where
         };
         match run_ffmpeg_encode(&nv_spec, cancel, on_progress).await {
             Ok(()) => return Ok(EncoderKind::Nvenc),
-            Err(e) if e == "Cancelled" => return Err(e),
+            Err(e) if e == "Cancelled" || e.contains("timed out") => return Err(e),
             Err(_) => {
-                tracing::warn!("NVENC encode failed at runtime; falling back to CPU libx264");
+                let rem_wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem_wait.is_zero() {
+                    drop(permit);
+                    return Err("Video compression timed out.".to_owned());
+                }
+                // Consumes and drops `permit` strictly before acquiring CPU fallback slot.
+                let _cpu_permit = tokio::time::timeout(
+                    rem_wait,
+                    scheduler.transition_to_cpu_fallback(permit, cancel),
+                )
+                .await
+                .map_err(|_| "Video compression timed out.".to_owned())??;
+                let rem_encode = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem_encode.is_zero() {
+                    return Err("Video compression timed out.".to_owned());
+                }
                 let cpu_spec = EncodePassSpec {
                     use_nvenc: false,
+                    timeout: rem_encode,
                     ..nv_spec
                 };
                 run_ffmpeg_encode(&cpu_spec, cancel, on_progress).await?;
@@ -538,6 +624,7 @@ async fn run_cpu_two_pass<F>(
 where
     F: FnMut(f32) + Send,
 {
+    let attempt_deadline = tokio::time::Instant::now() + timeout;
     let pass1 = EncodePassSpec {
         ffmpeg_bin: req.ffmpeg_bin,
         input: req.input,
@@ -554,8 +641,13 @@ where
     };
     run_ffmpeg_encode(&pass1, cancel, &mut |p| on_progress(p * 0.45)).await?;
 
+    let pass2_timeout = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if pass2_timeout.is_zero() {
+        return Err("Video compression timed out.".to_owned());
+    }
     let pass2 = EncodePassSpec {
         two_pass: Some((2, passlog_prefix)),
+        timeout: pass2_timeout,
         ..pass1
     };
     run_ffmpeg_encode(&pass2, cancel, &mut |p| on_progress(45.0 + p * 0.54)).await
@@ -575,6 +667,8 @@ async fn remux_faststart(
         "-loglevel",
         "error",
         "-y",
+        "-threads",
+        "1",
         "-protocol_whitelist",
         "file,pipe",
         "-i",
@@ -619,16 +713,13 @@ where
 {
     let mut cmd = Command::new(spec.ffmpeg_bin);
     set_process_group(&mut cmd);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-i",
-    ])
-    .arg(spec.input)
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if !spec.use_nvenc {
+        // Bound input decoder threads as well so parallel CPU encodes fit container CPU limits.
+        cmd.args(["-threads", "2"]);
+    }
+    cmd.args(["-protocol_whitelist", "file,pipe", "-i"])
+        .arg(spec.input)
     .args(["-map", "0:V:0"]);
 
     let is_pass_one = spec.two_pass.is_some_and(|(p, _)| p == 1);
@@ -677,23 +768,17 @@ where
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture encoder progress stream.".to_owned())?;
-    let stderr = child
+    let mut stderr = child
         .stderr
         .take()
         .ok_or_else(|| "Failed to capture encoder diagnostics.".to_owned())?;
 
     let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        let mut buf = Vec::new();
-        let mut lines = Vec::new();
-        while lines.len() < 20 {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => lines.push(String::from_utf8_lossy(&buf).into_owned()),
-            }
-        }
-        lines.join(" ")
+        use tokio::io::AsyncReadExt;
+        // Drain stderr up to cap and discard remainder so ffmpeg never blocks on a full pipe.
+        let mut sink = Vec::new();
+        let _ = (&mut stderr).take(256 * 1024).read_to_end(&mut sink).await;
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
     });
 
     let mut stdout_reader = BufReader::new(stdout);
@@ -749,9 +834,9 @@ where
         }
     };
 
-    let err_msg = stderr_task.await.unwrap_or_default();
+    let _ = stderr_task.await;
     if !status.success() {
-        tracing::warn!(exit = ?status.code(), detail = %err_msg.chars().take(400).collect::<String>(), "ffmpeg encode failed");
+        tracing::warn!(exit = ?status.code(), nvenc = spec.use_nvenc, "ffmpeg encode failed");
         return Err("FFmpeg encoding failed.".to_owned());
     }
     Ok(())
@@ -776,7 +861,8 @@ fn apply_video_codec_args(cmd: &mut Command, spec: &EncodePassSpec<'_>) {
             cmd.args(["-cq", &spec.quality.nvenc_cq().to_string(), "-b:v", "0"]);
         }
     } else {
-        cmd.args(["-c:v", "libx264", "-preset", "medium"]);
+        // Bound libx264 threads so parallel CPU encodes do not oversubscribe container CPUs.
+        cmd.args(["-c:v", "libx264", "-preset", "medium", "-threads", "2"]);
         if let Some(b) = spec.budget {
             let vkbps = (b.video_bps / 1000).max(60);
             let max_kbps = ((vkbps as f64) * 1.10).ceil() as u64;

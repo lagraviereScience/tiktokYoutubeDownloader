@@ -110,7 +110,9 @@ pub async fn resolve_url(
 
     let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf).await;
+        let _ = (&mut stderr).take(256 * 1024).read_to_end(&mut buf).await;
+        // Drain any remaining bytes so yt-dlp cannot block on a full stderr pipe.
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         buf
     });
 
@@ -166,7 +168,7 @@ pub async fn resolve_url(
         let total = entries.len();
         let slice = if total > max_playlist_items {
             warnings.push(format!(
-                "Playlist has more than {max_playlist_items} videos (the configured limit). Only the first {max_playlist_items} items were queued."
+                "Playlist has more than {max_playlist_items} videos (the available limit). Only the first {max_playlist_items} items were queued."
             ));
             &entries[..max_playlist_items]
         } else {
@@ -396,23 +398,16 @@ where
         .stdout
         .take()
         .ok_or_else(|| DownloadAttemptError::Fatal("Failed to capture downloader output.".to_owned()))?;
-    let stderr = child
+    let mut stderr = child
         .stderr
         .take()
         .ok_or_else(|| DownloadAttemptError::Fatal("Failed to capture downloader diagnostics.".to_owned()))?;
 
     let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
         let mut buf = Vec::new();
-        let mut lines = Vec::new();
-        while lines.len() < 40 {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => lines.push(String::from_utf8_lossy(&buf).into_owned()),
-            }
-        }
-        lines.join("\n")
+        let _ = (&mut stderr).take(256 * 1024).read_to_end(&mut buf).await;
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        String::from_utf8_lossy(&buf).into_owned()
     });
 
     let mut stdout_reader = BufReader::new(stdout);
@@ -468,8 +463,8 @@ where
     let stderr_text = stderr_task.await.unwrap_or_default();
     if !status.success() {
         let lower = stderr_text.to_lowercase();
-        tracing::warn!(exit = ?status.code(), detail = %stderr_text.chars().take(400).collect::<String>(), "yt-dlp download failed");
         let friendly = friendly_ytdlp_error(stderr_text.as_bytes());
+        tracing::warn!(exit = ?status.code(), reason = %friendly, "yt-dlp download failed");
         if lower.contains("403") || lower.contains("forbidden") {
             return Err(DownloadAttemptError::Retryable403(friendly));
         }

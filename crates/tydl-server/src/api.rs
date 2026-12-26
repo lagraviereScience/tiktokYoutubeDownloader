@@ -30,6 +30,10 @@ use crate::retention::directory_size_bytes;
 use crate::security::{ensure_file_within_dir, extract_client_ip, tokens_match};
 use crate::state::AppState;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Request payload for `POST /api/jobs`.
 #[derive(Debug, Deserialize)]
 pub struct CreateJobRequest {
@@ -38,7 +42,7 @@ pub struct CreateJobRequest {
     pub quality: QualityPreset,
     #[serde(default)]
     pub max_size_mb: Option<f64>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub download_entire_playlist: bool,
 }
 
@@ -175,7 +179,7 @@ pub async fn create_job(
     let mut final_links = Vec::with_capacity(parsed.valid.len());
     let mut force_zip = false;
     for mut link in parsed.valid {
-        if req.download_entire_playlist && link.playlist_id.is_some() {
+        if req.download_entire_playlist {
             if let Some(pid) = link.playlist_id.clone() {
                 link.kind = tydl_core::LinkKind::Playlist;
                 link.canonical_url = format!("https://www.youtube.com/playlist?list={pid}");
@@ -238,18 +242,12 @@ pub async fn job_events(
             AppError::ServiceUnavailable("Too many active progress streams. Try again shortly.".to_owned())
         })?;
 
-    // Subscribe BEFORE loading initial snapshot so no terminal update is missed in between.
-    let rx = state.subscribe_job(&job_id);
+    // Authorize BEFORE subscribing so unauthenticated random UUIDs cannot leak event_channels.
     let token = extract_token(&headers, query.token.as_deref());
-    let initial = match load_authorized_job(&state, &job_id, token) {
-        Ok(j) => j,
-        Err(e) => {
-            if uuid::Uuid::parse_str(&job_id).is_err() {
-                state.remove_event_channel(&job_id);
-            }
-            return Err(e);
-        }
-    };
+    let _ = load_authorized_job(&state, &job_id, token)?;
+    let rx = state.subscribe_job(&job_id);
+    // Re-load snapshot AFTER subscribing so no update between auth and subscribe is missed.
+    let initial = load_authorized_job(&state, &job_id, token)?;
 
     let state_for_lag = state.clone();
     let job_id_for_lag = job_id.clone();
@@ -545,4 +543,23 @@ fn percent_encode_rfc5987(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_job_request_defaults_to_entire_playlist() {
+        let omitted: CreateJobRequest =
+            serde_json::from_str(r#"{"input":"https://www.youtube.com/watch?v=jNQXAC9IVRw"}"#)
+                .unwrap();
+        assert!(omitted.download_entire_playlist);
+
+        let explicit_false: CreateJobRequest = serde_json::from_str(
+            r#"{"input":"https://www.youtube.com/watch?v=jNQXAC9IVRw","download_entire_playlist":false}"#,
+        )
+        .unwrap();
+        assert!(!explicit_false.download_entire_playlist);
+    }
 }
