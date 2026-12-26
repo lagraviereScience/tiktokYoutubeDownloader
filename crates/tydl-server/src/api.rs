@@ -42,6 +42,8 @@ pub struct CreateJobRequest {
     pub quality: QualityPreset,
     #[serde(default)]
     pub max_size_mb: Option<f64>,
+    #[serde(default)]
+    pub audio_only: bool,
     #[serde(default = "default_true")]
     pub download_entire_playlist: bool,
 }
@@ -111,6 +113,9 @@ pub async fn create_job(
             "Input is too large. Please paste fewer links.".to_owned(),
         ));
     }
+
+    validate_audio_size_combination(req.audio_only, req.max_size_mb)
+        .map_err(AppError::BadRequest)?;
 
     let max_size_mb = validate_max_size_mb(req.max_size_mb).map_err(AppError::BadRequest)?;
     if let Some(mb) = max_size_mb {
@@ -199,6 +204,7 @@ pub async fn create_job(
         final_links,
         req.quality,
         max_size_mb,
+        req.audio_only,
         warnings,
         force_zip,
         queue_permit,
@@ -333,7 +339,7 @@ pub async fn download_output(
     let content_type = if job.output_kind.as_deref() == Some("zip") {
         "application/zip"
     } else {
-        "video/mp4"
+        content_type_for_filename(&filename)
     };
 
     // Parse optional HTTP Range header (`bytes=start-end`) for resumable large downloads.
@@ -532,6 +538,36 @@ fn is_terminal_stage(stage: JobStage) -> bool {
     )
 }
 
+fn validate_audio_size_combination(
+    audio_only: bool,
+    max_size_mb: Option<f64>,
+) -> Result<(), String> {
+    if audio_only && max_size_mb.is_some() {
+        return Err(
+            "Maximum size per video cannot be combined with Audio Only mode.".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn content_type_for_filename(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "m4a" => "audio/mp4",
+        "mp3" => "audio/mpeg",
+        "opus" => "audio/ogg; codecs=opus",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "webm" => "audio/webm",
+        _ => "application/octet-stream",
+    }
+}
+
 fn percent_encode_rfc5987(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
@@ -561,5 +597,43 @@ mod tests {
         )
         .unwrap();
         assert!(!explicit_false.download_entire_playlist);
+        assert!(!explicit_false.audio_only);
+    }
+
+    #[test]
+    fn maps_audio_and_video_mime_types_from_extension() {
+        assert_eq!(content_type_for_filename("clip.mp4"), "video/mp4");
+        assert_eq!(content_type_for_filename("track.m4a"), "audio/mp4");
+        assert_eq!(content_type_for_filename("track.mp3"), "audio/mpeg");
+        assert_eq!(content_type_for_filename("track.opus"), "audio/ogg; codecs=opus");
+        assert_eq!(content_type_for_filename("track.ogg"), "audio/ogg");
+        assert_eq!(content_type_for_filename("track.flac"), "audio/flac");
+        assert_eq!(content_type_for_filename("bundle.zip"), "application/zip");
+        assert_eq!(content_type_for_filename("unknown.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn rejects_conflicting_audio_only_and_max_size_mb() {
+        assert!(validate_audio_size_combination(true, Some(5.0)).is_err());
+        assert!(validate_audio_size_combination(true, None).is_ok());
+        assert!(validate_audio_size_combination(false, Some(5.0)).is_ok());
+        assert!(validate_audio_size_combination(false, None).is_ok());
+    }
+
+    #[test]
+    fn audio_only_and_max_size_payload_deserializes_for_validation() {
+        let req: CreateJobRequest = serde_json::from_str(
+            r#"{"input":"https://www.youtube.com/watch?v=jNQXAC9IVRw","audio_only":true,"max_size_mb":5}"#,
+        )
+        .unwrap();
+        assert!(req.audio_only);
+        assert_eq!(req.max_size_mb, Some(5.0));
+
+        let ok_null: CreateJobRequest = serde_json::from_str(
+            r#"{"input":"https://www.youtube.com/watch?v=jNQXAC9IVRw","audio_only":true,"max_size_mb":null}"#,
+        )
+        .unwrap();
+        assert!(ok_null.audio_only);
+        assert!(ok_null.max_size_mb.is_none());
     }
 }

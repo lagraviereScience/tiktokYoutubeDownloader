@@ -54,7 +54,8 @@ export async function createJob(
   input: string,
   quality: QualityPreset,
   maxSizeMb: number | null,
-  downloadEntirePlaylist = true
+  downloadEntirePlaylist = true,
+  audioOnly = false
 ): Promise<CreateJobResult> {
   const res = await fetch('/api/jobs', {
     method: 'POST',
@@ -62,7 +63,8 @@ export async function createJob(
     body: JSON.stringify({
       input,
       quality,
-      max_size_mb: maxSizeMb,
+      max_size_mb: audioOnly ? null : maxSizeMb,
+      audio_only: audioOnly,
       download_entire_playlist: downloadEntirePlaylist
     })
   });

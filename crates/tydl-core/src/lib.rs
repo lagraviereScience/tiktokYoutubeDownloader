@@ -9,7 +9,10 @@ pub use budget::{
     compute_size_budget, format_bytes, mb_to_bytes, validate_max_size_mb, BYTES_PER_MB,
     MAX_MAX_SIZE_MB, MIN_MAX_SIZE_MB,
 };
-pub use sanitize::{ascii_header_filename, sanitize_mp4_filename, sanitize_stem, unique_mp4_filename};
+pub use sanitize::{
+    ascii_header_filename, sanitize_media_filename, sanitize_mp4_filename, sanitize_stem,
+    unique_media_filename, unique_mp4_filename,
+};
 pub use types::{
     AudioStrategy, EncoderKind, InvalidLink, ItemStatus, JobStage, LinkKind, ParsedInput, Platform,
     QualityPreset, SizeBudget, ValidatedLink,

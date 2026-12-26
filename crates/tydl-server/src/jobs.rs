@@ -13,27 +13,29 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tydl_core::{
-    unique_mp4_filename, EncoderKind, ItemStatus, JobStage, LinkKind, Platform, QualityPreset,
-    ValidatedLink,
+    unique_media_filename, unique_mp4_filename, EncoderKind, ItemStatus, JobStage, LinkKind,
+    Platform, QualityPreset, ValidatedLink,
 };
 use uuid::Uuid;
 
 use crate::db::{JobItemRecord, JobRecord};
-use crate::ffmpeg::{probe_media, transcode_to_mp4, TranscodeRequest};
+use crate::ffmpeg::{extract_audio_only, probe_media, transcode_to_mp4, TranscodeRequest};
 use crate::retention::directory_size_bytes;
 use crate::state::{lock_unpoison, AppState};
-use crate::ytdlp::{download_video, resolve_url};
+use crate::ytdlp::{download_audio, download_video, resolve_url};
 use crate::zip_pkg::create_mp4_zip;
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(350);
 const MAX_TOTAL_RESOLVE_DURATION: Duration = Duration::from_secs(180);
 
 /// Create a queued job record (bounded by `queue_semaphore`) and spawn its worker task.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_job(
     state: AppState,
     links: Vec<ValidatedLink>,
     quality: QualityPreset,
     max_size_mb: Option<f64>,
+    audio_only: bool,
     warnings: Vec<String>,
     force_zip: bool,
     queue_permit: OwnedSemaphorePermit,
@@ -49,6 +51,7 @@ pub fn spawn_job(
         stage: JobStage::Queued,
         quality,
         max_size_mb,
+        audio_only,
         total_items: 0,
         completed_items: 0,
         failed_items: 0,
@@ -118,6 +121,7 @@ pub fn spawn_job(
 /// Thread-safe, strictly monotonic snapshot publisher for concurrent item workers.
 struct SharedJob {
     record: Mutex<JobRecord>,
+    used_filenames: Mutex<HashSet<String>>,
     publish_mu: Mutex<()>,
     dirty: Mutex<bool>,
     last_emit: Mutex<Instant>,
@@ -127,10 +131,16 @@ impl SharedJob {
     fn new(record: JobRecord) -> Self {
         Self {
             record: Mutex::new(record),
+            used_filenames: Mutex::new(HashSet::new()),
             publish_mu: Mutex::new(()),
             dirty: Mutex::new(false),
             last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)),
         }
+    }
+
+    fn allocate_unique_filename(&self, title: &str, fallback_id: &str, ext: &str) -> String {
+        let mut used = lock_unpoison(&self.used_filenames, "shared_job.used_filenames");
+        unique_media_filename(title, fallback_id, ext, &mut used)
     }
 
     fn update_and_publish<F>(&self, state: &AppState, force_publish: bool, mutate: F)
@@ -302,7 +312,11 @@ fn initialize_job_items(
         .into_iter()
         .enumerate()
         .map(|(idx, (platform, url, id, title, duration))| {
-            let safe_name = unique_mp4_filename(&title, &id, &mut used_filenames);
+            let safe_name = if job.audio_only {
+                None
+            } else {
+                Some(unique_mp4_filename(&title, &id, &mut used_filenames))
+            };
             JobItemRecord {
                 id: format!("{}-{}", job.id, idx + 1),
                 job_id: job.id.clone(),
@@ -317,7 +331,7 @@ fn initialize_job_items(
                 encoder_used: None,
                 audio_strategy: None,
                 audio_bitrate_kbps: None,
-                output_filename: Some(safe_name),
+                output_filename: safe_name,
                 output_size_bytes: None,
                 warning: None,
                 error: None,
@@ -346,6 +360,7 @@ fn spawn_item_tasks(
     let mut task_map = HashMap::with_capacity(job.items.len());
     let quality = job.quality;
     let max_size_mb = job.max_size_mb;
+    let audio_only = job.audio_only;
 
     for (idx, item) in job.items.iter().enumerate() {
         let state_item = state.clone();
@@ -354,11 +369,9 @@ fn spawn_item_tasks(
         let out_dir_item = out_dir.to_path_buf();
         let work_dir_item = work_dir.to_path_buf();
         let src_url = item.source_url.clone();
+        let item_title = item.title.clone();
         let position = item.position;
-        let out_filename = item
-            .output_filename
-            .clone()
-            .unwrap_or_else(|| format!("video-{position}.mp4"));
+        let out_filename = item.output_filename.clone();
 
         let abort_handle = join_set.spawn(async move {
             process_single_item(
@@ -367,11 +380,13 @@ fn spawn_item_tasks(
                 idx,
                 position,
                 src_url,
+                item_title,
                 out_filename,
                 out_dir_item,
                 work_dir_item,
                 quality,
                 max_size_mb,
+                audio_only,
                 nvenc_available,
                 item_timeout,
                 cancel_item,
@@ -389,6 +404,7 @@ struct OutcomeSummary {
     used_nvenc: bool,
     used_cpu_fallback: bool,
     used_cpu: bool,
+    used_stream_copy: bool,
     was_cancelled: bool,
 }
 
@@ -403,6 +419,7 @@ async fn collect_item_outcomes(
         used_nvenc: false,
         used_cpu_fallback: false,
         used_cpu: false,
+        used_stream_copy: false,
         was_cancelled: false,
     };
 
@@ -413,7 +430,7 @@ async fn collect_item_outcomes(
                     EncoderKind::Nvenc => summary.used_nvenc = true,
                     EncoderKind::CpuFallback => summary.used_cpu_fallback = true,
                     EncoderKind::Cpu => summary.used_cpu = true,
-                    EncoderKind::StreamCopy => {}
+                    EncoderKind::StreamCopy => summary.used_stream_copy = true,
                 }
                 summary.successful_files.push((position, filename, path));
             }
@@ -469,7 +486,11 @@ async fn finalize_job_output(
         mark_failed(
             state,
             job,
-            "All videos in this job failed to process. Check the per-item errors below.",
+            if job.audio_only {
+                "All audio items in this job failed to process. Check the per-item errors below."
+            } else {
+                "All videos in this job failed to process. Check the per-item errors below."
+            },
         );
         return;
     }
@@ -478,6 +499,8 @@ async fn finalize_job_output(
         "cpu_fallback".to_owned()
     } else if summary.used_nvenc && summary.used_cpu {
         "nvenc+cpu".to_owned()
+    } else if summary.used_stream_copy && summary.used_cpu && job.audio_only {
+        "stream_copy+cpu".to_owned()
     } else if summary.used_nvenc {
         "nvenc".to_owned()
     } else if summary.used_cpu {
@@ -490,7 +513,11 @@ async fn finalize_job_output(
         let (filename, path) = &ordered_files[0];
         let size = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
         job.output_filename = Some(filename.clone());
-        job.output_kind = Some("mp4".to_owned());
+        job.output_kind = Some(if job.audio_only {
+            "audio".to_owned()
+        } else {
+            "mp4".to_owned()
+        });
         job.output_size_bytes = Some(size);
     } else if !package_zip_output(state, job, ordered_files, job_dir, out_dir, cancel_flag, timed_out).await {
         return;
@@ -521,8 +548,9 @@ async fn package_zip_output(
     job.stage = JobStage::PackagingZip;
     job.active_items = 0;
     job.current_title = Some(format!(
-        "Packaging {} MP4 files into ZIP",
-        ordered_files.len()
+        "Packaging {} {} files into ZIP",
+        ordered_files.len(),
+        if job.audio_only { "audio" } else { "MP4" }
     ));
     job.updated_at = Utc::now();
     state.publish_job(job);
@@ -570,11 +598,13 @@ async fn process_single_item(
     idx: usize,
     position: usize,
     src_url: String,
-    out_filename: String,
+    item_title: String,
+    video_out_filename: Option<String>,
     out_dir: PathBuf,
     work_dir: PathBuf,
     quality: QualityPreset,
     max_size_mb: Option<f64>,
+    audio_only: bool,
     nvenc_available: bool,
     item_timeout: Duration,
     cancel: CancellationToken,
@@ -584,9 +614,11 @@ async fn process_single_item(
         return ItemOutcome::Cancelled;
     }
 
-    if out_filename.contains('/') || out_filename.contains('\\') || out_filename.contains("..") {
-        fail_shared_item(&state, &shared, idx, "Invalid output filename generated.".to_owned());
-        return ItemOutcome::Failed { encoder: None };
+    if let Some(ref name) = video_out_filename {
+        if name.contains('/') || name.contains('\\') || name.contains("..") {
+            fail_shared_item(&state, &shared, idx, "Invalid output filename generated.".to_owned());
+            return ItemOutcome::Failed { encoder: None };
+        }
     }
 
     // Acquire global download slot (shared across ALL users and jobs) before creating work dir.
@@ -637,23 +669,42 @@ async fn process_single_item(
         job.items[idx].download_progress = Some(0.0);
     });
 
-    let dl_res = download_video(
-        &state.config.ytdlp_bin,
-        &state.config.ffmpeg_bin,
-        &state.config.cache_dir(),
-        &src_url,
-        &item_work,
-        quality.max_height(),
-        state.config.max_source_filesize_bytes,
-        item_timeout,
-        &cancel,
-        |pct| {
-            shared.update_and_publish(&state, pct >= 99.9, |job| {
-                job.items[idx].download_progress = Some(pct);
-            });
-        },
-    )
-    .await;
+    let dl_res = if audio_only {
+        download_audio(
+            &state.config.ytdlp_bin,
+            &state.config.ffmpeg_bin,
+            &state.config.cache_dir(),
+            &src_url,
+            &item_work,
+            state.config.max_source_filesize_bytes,
+            item_timeout,
+            &cancel,
+            |pct| {
+                shared.update_and_publish(&state, pct >= 99.9, |job| {
+                    job.items[idx].download_progress = Some(pct);
+                });
+            },
+        )
+        .await
+    } else {
+        download_video(
+            &state.config.ytdlp_bin,
+            &state.config.ffmpeg_bin,
+            &state.config.cache_dir(),
+            &src_url,
+            &item_work,
+            quality.max_height(),
+            state.config.max_source_filesize_bytes,
+            item_timeout,
+            &cancel,
+            |pct| {
+                shared.update_and_publish(&state, pct >= 99.9, |job| {
+                    job.items[idx].download_progress = Some(pct);
+                });
+            },
+        )
+        .await
+    };
 
     // Immediately release the download slot BEFORE probing/encoding!
     drop(dl_permit);
@@ -711,6 +762,83 @@ async fn process_single_item(
         job.items[idx].duration_seconds = Some(info.duration_seconds);
     });
 
+    if audio_only {
+        let audio_res = extract_audio_only(
+            &state.config.ffmpeg_bin,
+            &source_path,
+            &item_work,
+            &info,
+            quality,
+            item_timeout,
+            &state.scheduler,
+            &cancel,
+            |pct| {
+                shared.update_and_publish(&state, pct >= 99.9, |job| {
+                    job.items[idx].compress_progress = Some(pct);
+                });
+            },
+        )
+        .await;
+
+        let extracted = match audio_res {
+            Ok(a) => a,
+            Err(e) if e == "Cancelled" => {
+                let _ = tokio::fs::remove_dir_all(&item_work).await;
+                cancel_shared_item(&state, &shared, idx);
+                return ItemOutcome::Cancelled;
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_dir_all(&item_work).await;
+                fail_shared_item(&state, &shared, idx, err);
+                return ItemOutcome::Failed { encoder: None };
+            }
+        };
+
+        let out_filename = shared.allocate_unique_filename(
+            &item_title,
+            &format!("audio-{position}"),
+            extracted.extension,
+        );
+        if out_filename.contains('/') || out_filename.contains('\\') || out_filename.contains("..") {
+            let _ = tokio::fs::remove_dir_all(&item_work).await;
+            fail_shared_item(&state, &shared, idx, "Invalid output filename generated.".to_owned());
+            return ItemOutcome::Failed { encoder: None };
+        }
+        let final_audio = out_dir.join(&out_filename);
+        if let Err(e) = tokio::fs::rename(&extracted.temp_path, &final_audio).await {
+            tracing::error!(error = %e, "failed moving extracted audio into output dir");
+            let _ = tokio::fs::remove_dir_all(&item_work).await;
+            fail_shared_item(
+                &state,
+                &shared,
+                idx,
+                "Unable to finalize extracted audio file.".to_owned(),
+            );
+            return ItemOutcome::Failed { encoder: None };
+        }
+        let _ = tokio::fs::remove_dir_all(&item_work).await;
+
+        let encoder_used = extracted.encoder_used;
+        shared.update_and_publish(&state, true, |job| {
+            job.items[idx].status = ItemStatus::Ready;
+            job.items[idx].compress_progress = Some(100.0);
+            job.items[idx].encoder_used = Some(encoder_used);
+            job.items[idx].audio_strategy = Some(extracted.audio_strategy);
+            job.items[idx].audio_bitrate_kbps = extracted.audio_bitrate_kbps;
+            job.items[idx].output_filename = Some(out_filename.clone());
+            job.items[idx].output_size_bytes = Some(extracted.output_size_bytes);
+            job.items[idx].warning = extracted.warning;
+            job.completed_items += 1;
+        });
+        return ItemOutcome::Ready {
+            position,
+            filename: out_filename,
+            path: final_audio,
+            encoder: encoder_used,
+        };
+    }
+
+    let out_filename = video_out_filename.unwrap_or_else(|| format!("video-{position}.mp4"));
     let final_mp4 = out_dir.join(&out_filename);
     let req = TranscodeRequest {
         ffmpeg_bin: &state.config.ffmpeg_bin,
@@ -998,7 +1126,10 @@ fn recompute_job_summary(job: &mut JobRecord) {
     }
 
     job.current_title = if total_active > 1 {
-        Some(format!("Processing {total_active} videos concurrently"))
+        Some(format!(
+            "Processing {total_active} {} concurrently",
+            if job.audio_only { "audio tracks" } else { "videos" }
+        ))
     } else {
         first_active_title
     };

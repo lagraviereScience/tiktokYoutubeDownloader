@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
+  import AudioOnlyToggle from './lib/AudioOnlyToggle.svelte';
   import LinkArea from './lib/LinkArea.svelte';
   import ModeTabs, { type InterfaceMode } from './lib/ModeTabs.svelte';
   import OptionsBar from './lib/OptionsBar.svelte';
@@ -42,6 +43,7 @@
   let rawInput = $state('');
   let quality = $state<QualityPreset>('normal');
   let maxSizeRaw = $state('');
+  let audioOnly = $state(false);
   let wasmReady = $state(false);
   let health = $state<HealthInfo | null>(null);
 
@@ -98,7 +100,7 @@
         activeJob.stage === 'packaging_zip')
   );
 
-  let effectiveMaxSizeOk = $derived(mode === 'basic' ? true : maxSizeValidation.ok);
+  let effectiveMaxSizeOk = $derived(mode === 'basic' || audioOnly ? true : maxSizeValidation.ok);
 
   let canSubmit = $derived(
     !submitting && !isJobRunning && parsed.valid.length > 0 && effectiveMaxSizeOk
@@ -275,18 +277,19 @@
       if (!rawInput.trim()) formError = 'Paste at least one TikTok or YouTube URL first.';
       else if (parsed.valid.length === 0)
         formError = 'Fix the invalid URLs highlighted above before downloading.';
-      else if (mode === 'advanced' && !maxSizeValidation.ok)
+      else if (mode === 'advanced' && !audioOnly && !maxSizeValidation.ok)
         formError = maxSizeValidation.error;
       return;
     }
 
-    // Basic mode always uses backend defaults while preserving Advanced selections in state.
+    // Basic mode uses default video quality and no size cap; shared audioOnly applies in both modes.
     const submitQuality: QualityPreset = mode === 'basic' ? 'normal' : quality;
-    const submitMaxSize: number | null = mode === 'basic' ? null : maxSizeValidation.value;
+    const submitMaxSize: number | null =
+      mode === 'basic' || audioOnly ? null : maxSizeValidation.value;
 
     submitting = true;
     try {
-      const result = await createJob(rawInput, submitQuality, submitMaxSize, true);
+      const result = await createJob(rawInput, submitQuality, submitMaxSize, true, audioOnly);
       autoTriggeredFor = null;
       attachJob(result.job, result.download_token, true);
       await tick();
@@ -378,14 +381,22 @@
     >
       {#if mode === 'advanced'}
         <div class="intro">
-          <h1>Download TikTok &amp; YouTube as MP4</h1>
+          <h1>{audioOnly ? 'Download TikTok & YouTube audio' : 'Download TikTok & YouTube as MP4'}</h1>
           <p>
-            Paste videos or full YouTube playlists. Every output becomes a fast-start MP4 with
-            audio prioritized, optional strict size caps, and automatic browser delivery.
+            {#if audioOnly}
+              Paste videos or full YouTube playlists to extract the best available audio track without video (M4A, MP3, Opus, OGG, or FLAC).
+            {:else}
+              Paste videos or full YouTube playlists. Every output becomes a fast-start MP4 with
+              audio prioritized, optional strict per-video size caps, and automatic browser delivery.
+            {/if}
           </p>
         </div>
       {:else}
-        <h1 class="sr-only">TYDL — Download TikTok and YouTube Videos</h1>
+        <h1 class="sr-only">
+          {audioOnly
+            ? 'TYDL — Download TikTok and YouTube Audio'
+            : 'TYDL — Download TikTok and YouTube Videos'}
+        </h1>
       {/if}
 
       <form
@@ -409,8 +420,12 @@
           <OptionsBar
             bind:quality
             bind:maxSizeRaw
+            bind:audioOnly
             maxSizeError={maxSizeValidation.error}
             disabled={submitting}
+            onAudioOnlyChange={() => {
+              if (formError) formError = null;
+            }}
           />
         {/if}
 
@@ -422,6 +437,15 @@
         {/if}
 
         {#if mode === 'basic'}
+          <AudioOnlyToggle
+            bind:checked={audioOnly}
+            disabled={submitting}
+            compact
+            id="tydl-audio-only-basic"
+            onChange={() => {
+              if (formError) formError = null;
+            }}
+          />
           <div class="basic-submit-row">
             <button
               type="submit"
@@ -439,7 +463,11 @@
               {#if isJobRunning}
                 Job in progress below · Click Cancel to stop
               {:else if wantsZip}
-                Multiple videos or playlist will deliver one ZIP archive
+                {audioOnly
+                  ? 'Multiple items or playlist will deliver one ZIP of audio files'
+                  : 'Multiple videos or playlist will deliver one ZIP archive'}
+              {:else if audioOnly}
+                Single link delivers audio · Multiple links deliver one ZIP
               {:else}
                 Single video delivers MP4 · Multiple videos deliver one ZIP
               {/if}
@@ -650,6 +678,7 @@
   .intro p {
     margin: 0;
     max-width: 64ch;
+    min-height: calc(3 * 1.55em);
     font-size: 0.96875rem;
     line-height: 1.55;
     color: var(--color-ink-muted);

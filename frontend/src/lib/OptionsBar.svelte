@@ -1,28 +1,36 @@
 <script lang="ts">
+  import AudioOnlyToggle from './AudioOnlyToggle.svelte';
   import type { QualityPreset } from './types';
   import { estimateBudget } from './wasm';
 
   interface Props {
     quality: QualityPreset;
     maxSizeRaw: string;
-    maxSizeError: string | null;
+    audioOnly: boolean;
+    maxSizeError?: string | null;
     disabled?: boolean;
+    onAudioOnlyChange?: (checked: boolean) => void;
   }
 
   let {
     quality = $bindable(),
     maxSizeRaw = $bindable(),
+    audioOnly = $bindable(),
     maxSizeError = null,
-    disabled = false
+    disabled = false,
+    onAudioOnlyChange
   }: Props = $props();
 
-  const presets: { value: QualityPreset; label: string; detail: string }[] = [
-    { value: 'small', label: 'Small', detail: '480p max' },
-    { value: 'normal', label: 'Normal', detail: '720p max' },
-    { value: 'high', label: 'High', detail: '1080p max' }
+  const presets: { value: QualityPreset; label: string; detail: string; audioDetail: string }[] = [
+    { value: 'small', label: 'Small', detail: '480p max', audioDetail: '128k AAC' },
+    { value: 'normal', label: 'Normal', detail: '720p max', audioDetail: '192k AAC' },
+    { value: 'high', label: 'High', detail: '1080p max', audioDetail: '256k AAC' }
   ];
 
+  let maxSizeDisabled = $derived(disabled || audioOnly);
+
   let budgetPreview = $derived.by(() => {
+    if (audioOnly) return null;
     const trimmed = maxSizeRaw.trim();
     if (!trimmed) return null;
     const mb = Number(trimmed);
@@ -31,65 +39,96 @@
   });
 </script>
 
-<div class="options-rail">
-  <fieldset class="option-group" {disabled}>
-    <legend class="option-label">Video quality</legend>
-    <div class="segmented" role="radiogroup" aria-label="Video quality">
-      {#each presets as p}
-        <button
-          type="button"
-          role="radio"
-          aria-checked={quality === p.value}
-          class="seg-btn"
-          class:is-active={quality === p.value}
-          onclick={() => (quality = p.value)}
-        >
-          <span class="seg-title">{p.label}</span>
-          <span class="seg-detail mono">{p.detail}</span>
-        </button>
-      {/each}
-    </div>
-    <p class="option-note">Never upscaled beyond the source resolution.</p>
-  </fieldset>
+<div class="options-stack">
+  <AudioOnlyToggle
+    bind:checked={audioOnly}
+    {disabled}
+    id="tydl-audio-only-adv"
+    onChange={onAudioOnlyChange}
+  />
 
-  <div class="option-group">
-    <label for="tydl-max-size" class="option-label">
-      Maximum size per video <span class="label-optional">(optional)</span>
-    </label>
-    <div class="size-input-wrap" class:has-error={Boolean(maxSizeError)}>
-      <input
-        id="tydl-max-size"
-        type="number"
-        inputmode="decimal"
-        min="0.5"
-        max="10000"
-        step="0.5"
-        placeholder="e.g. 9"
-        bind:value={maxSizeRaw}
-        {disabled}
-        aria-invalid={Boolean(maxSizeError)}
-        aria-describedby="max-size-hint"
-      />
-      <span class="size-unit mono" aria-hidden="true">MB</span>
+  <div class="options-rail">
+    <fieldset class="option-group" {disabled}>
+      <legend class="option-label">{audioOnly ? 'Preferred audio quality' : 'Video quality'}</legend>
+      <div class="segmented" role="radiogroup" aria-label={audioOnly ? 'Preferred audio quality' : 'Video quality'}>
+        {#each presets as p}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={quality === p.value}
+            class="seg-btn"
+            class:is-active={quality === p.value}
+            onclick={() => (quality = p.value)}
+          >
+            <span class="seg-title">{p.label}</span>
+            <span class="seg-detail mono">{audioOnly ? p.audioDetail : p.detail}</span>
+          </button>
+        {/each}
+      </div>
+      <p class="option-note">
+        {#if audioOnly}
+          Original audio is kept when possible; this caps AAC bitrate only if conversion is needed.
+        {:else}
+          Never upscaled beyond the source resolution.
+        {/if}
+      </p>
+    </fieldset>
+
+    <div class="option-group" class:is-field-disabled={audioOnly}>
+      <label for="tydl-max-size" class="option-label">
+        Maximum size per video (MB) <span class="label-optional">(optional)</span>
+      </label>
+      <div
+        class="size-input-wrap"
+        class:has-error={!audioOnly && Boolean(maxSizeError)}
+        class:is-disabled={maxSizeDisabled}
+      >
+        <input
+          id="tydl-max-size"
+          type="number"
+          inputmode="decimal"
+          min="0.5"
+          max="10000"
+          step="0.5"
+          placeholder="e.g. 5"
+          bind:value={maxSizeRaw}
+          disabled={maxSizeDisabled}
+          aria-invalid={!audioOnly && Boolean(maxSizeError)}
+          aria-describedby="max-size-hint"
+        />
+        <span class="size-unit mono" aria-hidden="true">MB</span>
+      </div>
+      <p
+        id="max-size-hint"
+        class="option-note"
+        class:note-danger={!audioOnly && Boolean(maxSizeError)}
+      >
+        {#if audioOnly}
+          Maximum video size is only available for video downloads. Your value is saved for video mode.
+        {:else if maxSizeError}
+          {maxSizeError}
+        {:else if budgetPreview && budgetPreview.feasible}
+          Per video (total/ZIP may be larger) · 1 min clip: audio <span class="mono">{Math.round(budgetPreview.audio_bps / 1000)}k</span>, video <span class="mono">{Math.round(budgetPreview.video_bps / 1000)}k</span>
+        {:else if budgetPreview && !budgetPreview.feasible}
+          {budgetPreview.infeasibility_reason}
+        {:else}
+          Each video is compressed independently to stay within this size. The total download or ZIP archive may be larger.
+        {/if}
+      </p>
     </div>
-    <p id="max-size-hint" class="option-note" class:note-danger={Boolean(maxSizeError)}>
-      {#if maxSizeError}
-        {maxSizeError}
-      {:else if budgetPreview && budgetPreview.feasible}
-        Hard cap · for a 1 min clip: audio <span class="mono">{Math.round(budgetPreview.audio_bps / 1000)}k</span>, video <span class="mono">{Math.round(budgetPreview.video_bps / 1000)}k</span>
-      {:else if budgetPreview && !budgetPreview.feasible}
-        {budgetPreview.infeasibility_reason}
-      {:else}
-        Hard upper limit per MP4. Audio quality is reserved first.
-      {/if}
-    </p>
   </div>
 </div>
 
 <style>
+  .options-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 1.15rem;
+  }
+
   .options-rail {
     display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
     gap: 1.25rem;
     align-items: start;
   }
@@ -99,9 +138,14 @@
     font-size: 0.8125rem;
     font-weight: 600;
     line-height: 1.35;
-    color: var(--color-ink);
+    color: var(--color-text);
     padding: 0;
     margin: 0 0 0.5rem;
+  }
+
+  .is-field-disabled .option-label,
+  .is-field-disabled .label-optional {
+    color: var(--color-disabled-text);
   }
 
   .option-group {
@@ -114,14 +158,15 @@
 
   .option-note {
     margin: 0.5rem 0 0;
+    min-height: 4.2em;
     font-size: 0.76rem;
-    color: var(--color-ink-subtle);
+    color: var(--color-text-subtle);
     line-height: 1.4;
   }
 
   .label-optional {
     font-weight: 400;
-    color: var(--color-ink-subtle);
+    color: var(--color-text-subtle);
   }
 
   .segmented {
@@ -131,7 +176,7 @@
     height: 52px;
     border: 1px solid var(--color-border-strong);
     border-radius: var(--radius-control);
-    background: var(--color-surface-subtle);
+    background: var(--color-surface-secondary);
     gap: 3px;
   }
 
@@ -146,7 +191,7 @@
     border: 1px solid transparent;
     border-radius: 6px;
     background: transparent;
-    color: var(--color-ink-muted);
+    color: var(--color-text-secondary);
     transition: background-color 160ms var(--ease-out-expo),
       color 160ms var(--ease-out-expo),
       border-color 160ms var(--ease-out-expo),
@@ -173,7 +218,7 @@
 
   .seg-detail {
     font-size: 0.7rem;
-    color: var(--color-ink-subtle);
+    color: var(--color-text-subtle);
     line-height: 1.15;
   }
 
@@ -189,16 +234,24 @@
     background: var(--color-surface);
     height: 52px;
     overflow: hidden;
-    transition: border-color 160ms var(--ease-out-expo), box-shadow 160ms var(--ease-out-expo);
+    transition: border-color 160ms var(--ease-out-expo),
+      background-color 160ms var(--ease-out-expo),
+      box-shadow 160ms var(--ease-out-expo);
   }
 
-  .size-input-wrap:focus-within {
+  .size-input-wrap:focus-within:not(.is-disabled) {
     border-color: var(--color-focus);
     box-shadow: 0 0 0 3px var(--color-focus-ring);
   }
 
   .size-input-wrap.has-error {
-    border-color: var(--color-danger);
+    border-color: var(--color-error);
+  }
+
+  .size-input-wrap.is-disabled {
+    background: var(--color-disabled-bg);
+    border-color: var(--color-disabled-border);
+    cursor: not-allowed;
   }
 
   input {
@@ -209,14 +262,25 @@
     font-family: var(--font-mono);
     font-size: 0.9375rem;
     font-variant-numeric: tabular-nums;
-    color: var(--color-ink);
+    color: var(--color-text);
     caret-color: var(--color-accent);
   }
 
+  input:disabled {
+    color: var(--color-disabled-text);
+    cursor: not-allowed;
+    -webkit-text-fill-color: var(--color-disabled-text);
+  }
+
   input::placeholder {
-    color: var(--color-ink-subtle);
+    color: var(--color-text-subtle);
     font-family: var(--font-sans);
     font-size: 0.875rem;
+  }
+
+  input:disabled::placeholder {
+    color: var(--color-disabled-text);
+    -webkit-text-fill-color: var(--color-disabled-text);
   }
 
   input:focus {
@@ -228,21 +292,30 @@
     align-self: stretch;
     display: flex;
     align-items: center;
-    background: var(--color-surface-subtle);
+    background: var(--color-surface-secondary);
     border-left: 1px solid var(--color-border);
-    color: var(--color-ink-muted);
+    color: var(--color-text-secondary);
     font-size: 0.8125rem;
     font-weight: 500;
   }
 
+  .size-input-wrap.is-disabled .size-unit {
+    background: var(--color-disabled-bg);
+    border-left-color: var(--color-disabled-border);
+    color: var(--color-disabled-text);
+  }
+
   .note-danger {
-    color: var(--color-danger);
+    color: var(--color-error);
   }
 
   @media (max-width: 640px) {
     .options-rail {
       grid-template-columns: 1fr;
       gap: 1rem;
+    }
+    .option-note {
+      min-height: 2.8em;
     }
   }
 </style>

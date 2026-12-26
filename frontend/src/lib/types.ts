@@ -87,6 +87,7 @@ export interface JobRecord {
   stage: JobStage;
   quality: QualityPreset;
   max_size_mb: number | null;
+  audio_only: boolean;
   total_items: number;
   completed_items: number;
   failed_items: number;
@@ -95,7 +96,7 @@ export interface JobRecord {
   overall_progress: number | null;
   encoder_mode: string | null;
   output_filename: string | null;
-  output_kind: 'mp4' | 'zip' | null;
+  output_kind: 'mp4' | 'audio' | 'zip' | null;
   output_size_bytes: number | null;
   warnings: string[];
   error: string | null;

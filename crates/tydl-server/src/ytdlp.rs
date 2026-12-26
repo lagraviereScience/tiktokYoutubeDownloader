@@ -18,8 +18,10 @@ use tydl_core::{is_valid_yt_id, validate_single_url};
 use crate::security::{ensure_file_within_dir, verify_url_resolves_public};
 
 const MAX_METADATA_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROGRESS_LINE_BYTES: usize = 16 * 1024;
 const ALLOWED_MEDIA_EXTS: &[&str] = &[
-    "mkv", "mp4", "webm", "mov", "m4a", "mp3", "opus", "ts", "flv", "avi",
+    "mkv", "mp4", "webm", "mov", "m4a", "mp3", "opus", "ogg", "oga", "flac", "aac", "weba", "mka",
+    "wav", "ts", "flv", "avi",
 ];
 
 /// Metadata for a single video entry resolved from a URL or playlist.
@@ -267,6 +269,85 @@ pub async fn download_video<F>(
     max_filesize_bytes: u64,
     timeout: Duration,
     cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(f32) + Send,
+{
+    let format_candidates = [
+        format!("bv*[height<={max_height}]+ba/b[height<={max_height}]/b"),
+        format!(
+            "bv*[protocol^=m3u8][height<={max_height}]+ba[protocol^=m3u8]/bv*[protocol^=m3u8]+ba[protocol^=m3u8]/b[protocol^=m3u8]"
+        ),
+    ];
+    download_with_candidates(
+        ytdlp_bin,
+        ffmpeg_bin,
+        cache_dir,
+        url,
+        work_dir,
+        &format_candidates,
+        true,
+        max_filesize_bytes,
+        timeout,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Download the best available audio stream (without video when offered by the platform)
+/// to `work_dir` using `yt-dlp`.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_audio<F>(
+    ytdlp_bin: &str,
+    ffmpeg_bin: &str,
+    cache_dir: &Path,
+    url: &str,
+    work_dir: &Path,
+    max_filesize_bytes: u64,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(f32) + Send,
+{
+    // Prefer direct audio-only containers that copy losslessly without transcoding (m4a/mp3/opus/ogg/flac).
+    // Trailing `/b` handles platforms such as TikTok that sometimes publish only muxed video+audio streams;
+    // FFmpeg then strips the video track with `-vn -c:a copy`.
+    let format_candidates = [
+        "ba[ext=m4a]/ba[acodec^=mp4a]/ba[ext=mp3]/ba[ext=opus]/ba/b".to_owned(),
+        "ba[protocol^=m3u8]/b[protocol^=m3u8]".to_owned(),
+    ];
+    download_with_candidates(
+        ytdlp_bin,
+        ffmpeg_bin,
+        cache_dir,
+        url,
+        work_dir,
+        &format_candidates,
+        false,
+        max_filesize_bytes,
+        timeout,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_with_candidates<F>(
+    ytdlp_bin: &str,
+    ffmpeg_bin: &str,
+    cache_dir: &Path,
+    url: &str,
+    work_dir: &Path,
+    format_candidates: &[String],
+    merge_mkv: bool,
+    max_filesize_bytes: u64,
+    timeout: Duration,
+    cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
@@ -280,15 +361,16 @@ where
         .await
         .map_err(|_| "Could not validate video host.".to_owned())??;
 
-    let format_candidates = [
-        format!("bv*[height<={max_height}]+ba/b[height<={max_height}]/b"),
-        format!(
-            "bv*[protocol^=m3u8][height<={max_height}]+ba[protocol^=m3u8]/bv*[protocol^=m3u8]+ba[protocol^=m3u8]/b[protocol^=m3u8]"
-        ),
-    ];
-
-    let mut last_err = "Failed to download video from source platform.".to_owned();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_err = "Failed to download media from source platform.".to_owned();
     for (attempt, format_selector) in format_candidates.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err("Cancelled".to_owned());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Download timed out.".to_owned());
+        }
         if attempt > 0 {
             tracing::info!("direct HTTPS download returned HTTP 403; retrying with HLS (m3u8) fallback");
             cleanup_source_files(work_dir).await;
@@ -300,8 +382,9 @@ where
             url,
             work_dir,
             format_selector,
+            merge_mkv,
             max_filesize_bytes,
-            timeout,
+            remaining,
             cancel,
             &mut on_progress,
         )
@@ -332,6 +415,7 @@ async fn run_ytdlp_download_attempt<F>(
     url: &str,
     work_dir: &Path,
     format_selector: &str,
+    merge_mkv: bool,
     max_filesize_bytes: u64,
     timeout: Duration,
     cancel: &CancellationToken,
@@ -371,12 +455,11 @@ where
         "30",
         "--max-filesize",
         &max_filesize_arg,
-        "--merge-output-format",
-        "mkv",
-        "-f",
-        format_selector,
-        "-o",
     ]);
+    if merge_mkv {
+        cmd.args(["--merge-output-format", "mkv"]);
+    }
+    cmd.args(["-f", format_selector, "-o"]);
     cmd.arg(&output_template);
 
     if let Some(dir) = ffmpeg_dir {
@@ -422,13 +505,15 @@ where
             tokio::select! {
                 _ = cancel.cancelled() => {
                     terminate_child(&mut child).await;
+                    stderr_task.abort();
                     return Err(DownloadAttemptError::Fatal("Cancelled".to_owned()));
                 }
                 _ = &mut deadline => {
                     terminate_child(&mut child).await;
+                    stderr_task.abort();
                     return Err(DownloadAttemptError::Fatal("Download timed out.".to_owned()));
                 }
-                read_res = stdout_reader.read_until(b'\n', &mut line_buf) => match read_res {
+                read_res = read_bounded_line(&mut stdout_reader, &mut line_buf, MAX_PROGRESS_LINE_BYTES) => match read_res {
                     Ok(0) | Err(_) => {
                         stdout_open = false;
                     }
@@ -444,10 +529,12 @@ where
             tokio::select! {
                 _ = cancel.cancelled() => {
                     terminate_child(&mut child).await;
+                    stderr_task.abort();
                     return Err(DownloadAttemptError::Fatal("Cancelled".to_owned()));
                 }
                 _ = &mut deadline => {
                     terminate_child(&mut child).await;
+                    stderr_task.abort();
                     return Err(DownloadAttemptError::Fatal("Download timed out.".to_owned()));
                 }
                 wait_res = child.wait() => {
@@ -465,7 +552,7 @@ where
         let lower = stderr_text.to_lowercase();
         let friendly = friendly_ytdlp_error(stderr_text.as_bytes());
         tracing::warn!(exit = ?status.code(), reason = %friendly, "yt-dlp download failed");
-        if lower.contains("403") || lower.contains("forbidden") {
+        if lower.contains("http error 403") || lower.contains("403 forbidden") {
             return Err(DownloadAttemptError::Retryable403(friendly));
         }
         return Err(DownloadAttemptError::Fatal(friendly));
@@ -536,6 +623,35 @@ fn parse_ytdlp_percent(line: &str) -> Option<f32> {
     let cleaned = raw.trim().trim_end_matches('%').trim();
     let val: f32 = cleaned.parse().ok()?;
     val.is_finite().then(|| val.clamp(0.0, 100.0))
+}
+
+/// Read a single newline-delimited line capped at `max_bytes`, discarding any excess bytes
+/// up to the next newline so malformed subprocess output cannot grow memory unboundedly.
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let nl_pos = available.iter().position(|&b| b == b'\n');
+        let consume = nl_pos.map_or(available.len(), |idx| idx + 1);
+        if buf.len() < max_bytes {
+            let room = max_bytes - buf.len();
+            let take = consume.min(room);
+            buf.extend_from_slice(&available[..take]);
+        }
+        reader.consume(consume);
+        total = total.saturating_add(consume);
+        if nl_pos.is_some() {
+            return Ok(total);
+        }
+    }
 }
 
 async fn find_downloaded_source(work_dir: &Path) -> Option<PathBuf> {

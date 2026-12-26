@@ -17,6 +17,8 @@ pub struct JobRecord {
     pub stage: JobStage,
     pub quality: QualityPreset,
     pub max_size_mb: Option<f64>,
+    #[serde(default)]
+    pub audio_only: bool,
     pub total_items: usize,
     pub completed_items: usize,
     pub failed_items: usize,
@@ -80,6 +82,7 @@ impl Database {
                  stage TEXT NOT NULL,
                  quality TEXT NOT NULL,
                  max_size_mb REAL,
+                 audio_only INTEGER NOT NULL DEFAULT 0,
                  total_items INTEGER NOT NULL DEFAULT 0,
                  completed_items INTEGER NOT NULL DEFAULT 0,
                  failed_items INTEGER NOT NULL DEFAULT 0,
@@ -123,6 +126,40 @@ impl Database {
         )
         .map_err(|e| format!("Failed to initialize schema: {e}"))?;
 
+        // Idempotent migration for existing databases created before audio_only support.
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Failed to begin schema migration transaction: {e}"))?;
+        let migrate_res: Result<(), String> = (|| {
+            let has_audio_only = {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(jobs)")
+                    .map_err(|e| format!("Failed to inspect jobs schema: {e}"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| format!("Failed to query jobs columns: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to collect jobs columns: {e}"))?;
+                cols.iter().any(|c| c == "audio_only")
+            };
+            if !has_audio_only {
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN audio_only INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Failed to migrate jobs.audio_only column: {e}"))?;
+            }
+            Ok(())
+        })();
+        match migrate_res {
+            Ok(()) => conn
+                .execute_batch("COMMIT;")
+                .map_err(|e| format!("Failed to commit schema migration: {e}"))?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -144,16 +181,17 @@ impl Database {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO jobs (
-                id, token, stage, quality, max_size_mb, total_items, completed_items, failed_items,
+                id, token, stage, quality, max_size_mb, audio_only, total_items, completed_items, failed_items,
                 active_items, current_title, overall_progress, encoder_mode, output_filename,
                 output_kind, output_size_bytes, warnings_json, error, created_at, updated_at, expires_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
             params![
                 job.id,
                 job.token,
                 enum_to_str(&job.stage),
                 enum_to_str(&job.quality),
                 job.max_size_mb,
+                i64::from(job.audio_only),
                 job.total_items as i64,
                 job.completed_items as i64,
                 job.failed_items as i64,
@@ -263,7 +301,7 @@ impl Database {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT id, token, stage, quality, max_size_mb, total_items, completed_items,
+                "SELECT id, token, stage, quality, max_size_mb, audio_only, total_items, completed_items,
                         failed_items, active_items, current_title, overall_progress, encoder_mode,
                         output_filename, output_kind, output_size_bytes, warnings_json, error,
                         created_at, updated_at, expires_at
@@ -272,28 +310,29 @@ impl Database {
                 |r| {
                     let stage_s: String = r.get(2)?;
                     let quality_s: String = r.get(3)?;
-                    let warnings_s: String = r.get(15)?;
-                    let created_s: String = r.get(17)?;
-                    let updated_s: String = r.get(18)?;
-                    let expires_s: String = r.get(19)?;
+                    let warnings_s: String = r.get(16)?;
+                    let created_s: String = r.get(18)?;
+                    let updated_s: String = r.get(19)?;
+                    let expires_s: String = r.get(20)?;
                     Ok(JobRecord {
                         id: r.get(0)?,
                         token: r.get(1)?,
                         stage: str_to_enum(&stage_s, JobStage::Failed),
                         quality: str_to_enum(&quality_s, QualityPreset::Normal),
                         max_size_mb: r.get(4)?,
-                        total_items: r.get::<_, i64>(5)? as usize,
-                        completed_items: r.get::<_, i64>(6)? as usize,
-                        failed_items: r.get::<_, i64>(7)? as usize,
-                        active_items: r.get::<_, i64>(8)? as usize,
-                        current_title: r.get(9)?,
-                        overall_progress: r.get(10)?,
-                        encoder_mode: r.get(11)?,
-                        output_filename: r.get(12)?,
-                        output_kind: r.get(13)?,
-                        output_size_bytes: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+                        audio_only: r.get::<_, i64>(5)? != 0,
+                        total_items: r.get::<_, i64>(6)? as usize,
+                        completed_items: r.get::<_, i64>(7)? as usize,
+                        failed_items: r.get::<_, i64>(8)? as usize,
+                        active_items: r.get::<_, i64>(9)? as usize,
+                        current_title: r.get(10)?,
+                        overall_progress: r.get(11)?,
+                        encoder_mode: r.get(12)?,
+                        output_filename: r.get(13)?,
+                        output_kind: r.get(14)?,
+                        output_size_bytes: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
                         warnings: serde_json::from_str(&warnings_s).unwrap_or_default(),
-                        error: r.get(16)?,
+                        error: r.get(17)?,
                         created_at: parse_dt(&created_s),
                         updated_at: parse_dt(&updated_s),
                         expires_at: parse_dt(&expires_s),
@@ -473,4 +512,80 @@ fn parse_dt(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_db_and_persists_audio_only_flag() {
+        let tmp = std::env::temp_dir().join(format!("tydl-db-test-{}.sqlite3", uuid::Uuid::new_v4()));
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    token TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    quality TEXT NOT NULL,
+                    max_size_mb REAL,
+                    total_items INTEGER NOT NULL DEFAULT 0,
+                    completed_items INTEGER NOT NULL DEFAULT 0,
+                    failed_items INTEGER NOT NULL DEFAULT 0,
+                    active_items INTEGER NOT NULL DEFAULT 0,
+                    current_title TEXT,
+                    overall_progress REAL,
+                    encoder_mode TEXT,
+                    output_filename TEXT,
+                    output_kind TEXT,
+                    output_size_bytes INTEGER,
+                    warnings_json TEXT NOT NULL DEFAULT '[]',
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&tmp).expect("migration succeeds");
+        let now = Utc::now();
+        let job = JobRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            token: "tok".to_owned(),
+            stage: JobStage::Queued,
+            quality: QualityPreset::High,
+            max_size_mb: None,
+            audio_only: true,
+            total_items: 0,
+            completed_items: 0,
+            failed_items: 0,
+            active_items: 0,
+            current_title: None,
+            overall_progress: None,
+            encoder_mode: None,
+            output_filename: None,
+            output_kind: None,
+            output_size_bytes: None,
+            warnings: Vec::new(),
+            error: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: now + Duration::minutes(60),
+            items: Vec::new(),
+        };
+        db.insert_job(&job).unwrap();
+        drop(db);
+
+        // Re-opening the migrated DB must be idempotent and preserve existing rows.
+        let reopened = Database::open(&tmp).expect("second open is idempotent");
+        let loaded = reopened.get_job(&job.id).unwrap().unwrap();
+        assert!(loaded.audio_only);
+        assert_eq!(loaded.quality, QualityPreset::High);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp.display()));
+    }
 }

@@ -18,7 +18,9 @@ use tydl_core::{
 };
 
 use crate::scheduler::Scheduler;
-use crate::ytdlp::terminate_child;
+use crate::ytdlp::{read_bounded_line, terminate_child};
+
+const MAX_PROGRESS_LINE_BYTES: usize = 16 * 1024;
 
 /// Probed properties of a downloaded source media file.
 #[derive(Debug, Clone)]
@@ -54,6 +56,367 @@ pub struct EncodeResult {
     pub audio_strategy: AudioStrategy,
     pub audio_bitrate_kbps: Option<u32>,
     pub warning: Option<String>,
+}
+
+/// Summary returned after extracting an audio-only output file.
+#[derive(Debug, Clone)]
+pub struct AudioExtractResult {
+    pub temp_path: std::path::PathBuf,
+    pub extension: &'static str,
+    pub output_size_bytes: u64,
+    pub encoder_used: EncoderKind,
+    pub audio_strategy: AudioStrategy,
+    pub audio_bitrate_kbps: Option<u32>,
+    pub warning: Option<String>,
+}
+
+/// Determine a lossless stream-copy container extension for a probed audio codec.
+/// Returns `(extension, needs_faststart)` or `None` when transcoding to AAC (`.m4a`) is required.
+#[must_use]
+pub fn copyable_audio_container(codec: Option<&str>) -> Option<(&'static str, bool)> {
+    match codec? {
+        "aac" => Some(("m4a", true)),
+        "mp3" => Some(("mp3", false)),
+        "opus" => Some(("opus", false)),
+        "vorbis" => Some(("ogg", false)),
+        "flac" => Some(("flac", false)),
+        _ => None,
+    }
+}
+
+/// Extract audio only (strictly `-vn`), preferring lossless stream copy into a matching
+/// container (`.m4a`, `.mp3`, `.opus`, `.ogg`, `.flac`) and falling back to bounded CPU AAC
+/// encoding (`.m4a`) only when necessary. Never consumes a GPU video-encoding slot.
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_audio_only<F>(
+    ffmpeg_bin: &str,
+    input: &Path,
+    work_dir: &Path,
+    info: &MediaInfo,
+    quality: QualityPreset,
+    timeout: Duration,
+    scheduler: &Scheduler,
+    cancel: &CancellationToken,
+    mut on_progress: F,
+) -> Result<AudioExtractResult, String>
+where
+    F: FnMut(f32) + Send,
+{
+    if !info.has_audio {
+        return Err("No audio track was found in this media item.".to_owned());
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    if let Some((ext, faststart)) = copyable_audio_container(info.audio_codec.as_deref()) {
+        let out_path = work_dir.join(format!("audio_out.{ext}"));
+        let rem_io = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem_io.is_zero() {
+            return Err("Audio extraction timed out.".to_owned());
+        }
+        let io_permit = tokio::time::timeout(rem_io, scheduler.acquire_media_io(cancel))
+            .await
+            .map_err(|_| "Audio extraction timed out.".to_owned())??;
+        let rem_copy = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem_copy.is_zero() {
+            drop(io_permit);
+            return Err("Audio extraction timed out.".to_owned());
+        }
+        let copy_res = run_audio_copy(
+            ffmpeg_bin,
+            input,
+            &out_path,
+            faststart,
+            rem_copy,
+            cancel,
+        )
+        .await;
+        drop(io_permit);
+
+        match copy_res {
+            Ok(()) => {
+                let actual = file_len(&out_path).await;
+                if actual > 0 {
+                    on_progress(100.0);
+                    return Ok(AudioExtractResult {
+                        temp_path: out_path,
+                        extension: ext,
+                        output_size_bytes: actual,
+                        encoder_used: EncoderKind::StreamCopy,
+                        audio_strategy: AudioStrategy::Copy,
+                        audio_bitrate_kbps: info
+                            .audio_bitrate_bps
+                            .and_then(|b| u32::try_from(b / 1000).ok()),
+                        warning: None,
+                    });
+                }
+                let _ = tokio::fs::remove_file(&out_path).await;
+            }
+            Err(e) if e == "Cancelled" || e.contains("timed out") => {
+                let _ = tokio::fs::remove_file(&out_path).await;
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&out_path).await;
+                tracing::info!(
+                    codec = ?info.audio_codec,
+                    "audio stream copy failed; falling back to CPU AAC transcode"
+                );
+            }
+        }
+    }
+
+    // Transcode fallback uses CPU encoding pool (bounded by MAX_PARALLEL_CPU_ENCODINGS),
+    // never occupying a GPU video-encoding slot.
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("Audio extraction timed out.".to_owned());
+    }
+    let _cpu_permit = tokio::time::timeout(remaining, scheduler.acquire_cpu(cancel))
+        .await
+        .map_err(|_| "Audio extraction timed out.".to_owned())??;
+
+    let rem_encode = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem_encode.is_zero() {
+        return Err("Audio extraction timed out.".to_owned());
+    }
+
+    let out_path = work_dir.join("audio_out.m4a");
+    let target_bps = choose_audio_fallback_bps(info.audio_bitrate_bps, quality);
+    let target_kbps = (target_bps / 1000).max(64);
+
+    if let Err(err) = run_audio_aac_transcode(
+        ffmpeg_bin,
+        input,
+        &out_path,
+        info.duration_seconds,
+        target_kbps,
+        rem_encode,
+        cancel,
+        &mut on_progress,
+    )
+    .await
+    {
+        let _ = tokio::fs::remove_file(&out_path).await;
+        return Err(err);
+    }
+
+    let actual = file_len(&out_path).await;
+    if actual == 0 {
+        let _ = tokio::fs::remove_file(&out_path).await;
+        return Err("Extracted audio file is empty.".to_owned());
+    }
+    on_progress(100.0);
+
+    Ok(AudioExtractResult {
+        temp_path: out_path,
+        extension: "m4a",
+        output_size_bytes: actual,
+        encoder_used: EncoderKind::Cpu,
+        audio_strategy: AudioStrategy::TranscodeAac,
+        audio_bitrate_kbps: Some(target_kbps as u32),
+        warning: Some(
+            "Original audio format required conversion; saved as high-quality AAC (.m4a)."
+                .to_owned(),
+        ),
+    })
+}
+
+async fn run_audio_copy(
+    ffmpeg_bin: &str,
+    input: &Path,
+    output: &Path,
+    faststart: bool,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg_bin);
+    set_process_group(&mut cmd);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-threads",
+        "1",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+    ])
+    .arg(input)
+    .args(["-vn", "-map", "0:a:0", "-c:a", "copy"]);
+    if faststart {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|_| "Audio extraction failed.".to_owned())?;
+    let mut stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut s) = stderr.take() {
+            let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+        }
+    });
+
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            terminate_child(&mut child).await;
+            stderr_task.abort();
+            return Err("Cancelled".to_owned());
+        }
+        r = tokio::time::timeout(timeout, child.wait()) => match r {
+            Ok(Ok(s)) => s,
+            Ok(Err(_)) => {
+                stderr_task.abort();
+                return Err("Audio extraction failed.".to_owned());
+            }
+            Err(_) => {
+                terminate_child(&mut child).await;
+                stderr_task.abort();
+                return Err("Audio extraction timed out.".to_owned());
+            }
+        }
+    };
+    let _ = stderr_task.await;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Audio stream copy failed.".to_owned())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_audio_aac_transcode<F>(
+    ffmpeg_bin: &str,
+    input: &Path,
+    output: &Path,
+    duration_seconds: f64,
+    target_kbps: u64,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(f32) + Send,
+{
+    let mut cmd = Command::new(ffmpeg_bin);
+    set_process_group(&mut cmd);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-threads",
+        "2",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+    ])
+    .arg(input)
+    .args([
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        &format!("{target_kbps}k"),
+        "-movflags",
+        "+faststart",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+    ])
+    .arg(output)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        tracing::error!(error = %e, "failed to spawn ffmpeg for audio transcode");
+        "Audio encoder failed to start.".to_owned()
+    })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture audio progress stream.".to_owned())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture audio encoder diagnostics.".to_owned())?;
+
+    let stderr_task = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    });
+
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
+    let total_us = (duration_seconds * 1_000_000.0).max(1.0);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let mut stdout_open = true;
+    let status = loop {
+        if stdout_open {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    terminate_child(&mut child).await;
+                    stderr_task.abort();
+                    return Err("Cancelled".to_owned());
+                }
+                _ = &mut deadline => {
+                    terminate_child(&mut child).await;
+                    stderr_task.abort();
+                    return Err("Audio extraction timed out.".to_owned());
+                }
+                read_res = read_bounded_line(&mut stdout_reader, &mut line_buf, MAX_PROGRESS_LINE_BYTES) => match read_res {
+                    Ok(0) | Err(_) => stdout_open = false,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&line_buf);
+                        if let Some(us_str) = line.strip_prefix("out_time_us=") {
+                            if let Ok(us) = us_str.trim().parse::<f64>() {
+                                if us.is_finite() && us >= 0.0 {
+                                    on_progress(((us / total_us) * 100.0).clamp(0.0, 99.0) as f32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    terminate_child(&mut child).await;
+                    stderr_task.abort();
+                    return Err("Cancelled".to_owned());
+                }
+                _ = &mut deadline => {
+                    terminate_child(&mut child).await;
+                    stderr_task.abort();
+                    return Err("Audio extraction timed out.".to_owned());
+                }
+                wait_res = child.wait() => {
+                    break wait_res.map_err(|e| {
+                        tracing::error!(error = %e, "ffmpeg audio wait failed");
+                        "Audio encoder exited unexpectedly.".to_owned()
+                    })?;
+                }
+            }
+        }
+    };
+
+    let _ = stderr_task.await;
+    if !status.success() {
+        tracing::warn!(exit = ?status.code(), "ffmpeg audio transcode failed");
+        return Err("Audio conversion failed.".to_owned());
+    }
+    Ok(())
 }
 
 struct EncodePassSpec<'a> {
@@ -418,6 +781,10 @@ where
                         }
                     };
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        cleanup_passlogs(&passlog_prefix).await;
+                        return Err("Video compression timed out.".to_owned());
+                    }
                     let res = run_cpu_two_pass(
                         req,
                         &passlog_prefix,
@@ -465,6 +832,10 @@ where
                 permit = Some(cpu_permit);
             }
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                cleanup_passlogs(&passlog_prefix).await;
+                return Err("Video compression timed out.".to_owned());
+            }
             run_cpu_two_pass(
                 req,
                 &passlog_prefix,
@@ -946,5 +1317,39 @@ async fn cleanup_passlogs(prefix: &Path) {
     let base = prefix.to_string_lossy();
     for suffix in ["-0.log", "-0.log.mbtree"] {
         let _ = tokio::fs::remove_file(format!("{base}{suffix}")).await;
+    }
+}
+
+fn choose_audio_fallback_bps(source_bitrate_bps: Option<u64>, quality: QualityPreset) -> u64 {
+    match source_bitrate_bps {
+        Some(src) => quality
+            .target_audio_bps()
+            .min(src.saturating_add(32_000))
+            .clamp(64_000, 256_000),
+        None => quality.target_audio_bps().clamp(64_000, 256_000),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_copyable_audio_codecs_to_exact_extensions() {
+        assert_eq!(copyable_audio_container(Some("aac")), Some(("m4a", true)));
+        assert_eq!(copyable_audio_container(Some("mp3")), Some(("mp3", false)));
+        assert_eq!(copyable_audio_container(Some("opus")), Some(("opus", false)));
+        assert_eq!(copyable_audio_container(Some("vorbis")), Some(("ogg", false)));
+        assert_eq!(copyable_audio_container(Some("flac")), Some(("flac", false)));
+        assert_eq!(copyable_audio_container(Some("pcm_s16le")), None);
+        assert_eq!(copyable_audio_container(None), None);
+    }
+
+    #[test]
+    fn audio_fallback_bitrate_avoids_upscaling_low_bitrate_sources() {
+        assert_eq!(choose_audio_fallback_bps(Some(64_000), QualityPreset::High), 96_000);
+        assert_eq!(choose_audio_fallback_bps(Some(192_000), QualityPreset::Small), 128_000);
+        assert_eq!(choose_audio_fallback_bps(Some(192_000), QualityPreset::High), 224_000);
+        assert_eq!(choose_audio_fallback_bps(None, QualityPreset::Normal), 192_000);
     }
 }

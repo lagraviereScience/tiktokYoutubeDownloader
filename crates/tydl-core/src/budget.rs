@@ -249,4 +249,15 @@ mod tests {
         assert_eq!(validate_max_size_mb(Some(9.0)).unwrap(), Some(9.0));
         assert_eq!(validate_max_size_mb(None).unwrap(), None);
     }
+
+    #[test]
+    fn per_video_budget_is_independent_of_other_items() {
+        let video_a = compute_size_budget(5.0, 60.0, QualityPreset::Normal, Some(128_000), 0.94);
+        let video_b = compute_size_budget(5.0, 120.0, QualityPreset::Normal, Some(128_000), 0.94);
+        assert!(video_a.feasible && video_b.feasible);
+        assert_eq!(video_a.hard_limit_bytes, 5_000_000);
+        assert_eq!(video_b.hard_limit_bytes, 5_000_000);
+        // A longer clip gets a lower video bitrate while keeping the full 5 MB cap for itself.
+        assert!(video_b.video_bps < video_a.video_bps);
+    }
 }

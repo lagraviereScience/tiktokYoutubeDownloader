@@ -35,30 +35,39 @@
     onManualDownload
   }: Props = $props();
 
-  const STAGE_STEPS: { key: JobStage[]; label: string }[] = [
+  const STAGE_STEPS: { key: JobStage[]; label: string }[] = $derived([
     { key: ['resolving_urls'], label: 'Resolve' },
     { key: ['extracting_playlists'], label: 'Playlist' },
     { key: ['downloading'], label: 'Download' },
-    { key: ['compressing'], label: 'Compress' },
+    { key: ['compressing'], label: job.audio_only ? 'Extract' : 'Compress' },
     { key: ['packaging_zip'], label: 'Package' },
     { key: ['ready', 'partial_failure'], label: 'Ready' },
     { key: ['delivering', 'completed'], label: 'Deliver' }
-  ];
+  ]);
 
-  const STAGE_LABEL: Record<JobStage, string> = {
+  const STAGE_LABEL: Record<JobStage, string> = $derived({
     queued: 'Queued for processing',
     resolving_urls: 'Resolving URLs',
     extracting_playlists: 'Extracting playlist entries',
-    downloading: 'Downloading source videos',
-    compressing: 'Compressing and converting to MP4',
-    packaging_zip: 'Preparing ZIP archive',
+    downloading: job.audio_only ? 'Downloading source media' : 'Downloading source videos',
+    compressing: job.audio_only
+      ? 'Extracting and preparing audio files'
+      : 'Compressing and converting to MP4',
+    packaging_zip: job.audio_only ? 'Preparing audio ZIP archive' : 'Preparing ZIP archive',
     ready: 'Ready to download',
     delivering: 'Delivering files to your browser',
     completed: 'Download complete',
     partial_failure: 'Ready (some items failed)',
     failed: 'Job failed',
     cancelled: 'Job cancelled'
-  };
+  });
+
+  function fileExtUpper(name: string | null): string {
+    if (!name) return '';
+    const dot = name.lastIndexOf('.');
+    if (dot <= 0 || dot === name.length - 1) return '';
+    return name.slice(dot + 1).toUpperCase();
+  }
 
   let isActive = $derived(
     job.stage === 'queued' ||
@@ -89,6 +98,18 @@
   });
 
   function encoderLabel(mode: string | null): string {
+    if (job.audio_only) {
+      switch (mode) {
+        case 'stream_copy':
+          return 'Audio copy (no re-encode)';
+        case 'stream_copy+cpu':
+          return 'Audio copy + CPU AAC';
+        case 'cpu':
+          return 'CPU audio encode (AAC)';
+        default:
+          return 'Pending';
+      }
+    }
     switch (mode) {
       case 'nvenc':
         return 'NVENC GPU';
@@ -231,7 +252,15 @@
         <div>
           <p class="dl-filename mono">{job.output_filename}</p>
           <p class="dl-sub">
-            {job.output_kind === 'zip' ? 'ZIP archive of individual MP4 files' : 'Verified MP4 video'}
+            {#if job.output_kind === 'zip'}
+              {job.audio_only
+                ? 'ZIP archive of individual audio files'
+                : 'ZIP archive of individual MP4 files'}
+            {:else if job.audio_only}
+              Verified {fileExtUpper(job.output_filename) || 'audio'} file
+            {:else}
+              Verified MP4 video
+            {/if}
             · <span class="mono">{formatBytes(job.output_size_bytes)}</span>
             {#if autoTriggered} · Download started automatically{/if}
           </p>
@@ -247,7 +276,15 @@
           onclick={onManualDownload}
         >
           {@html iconDownload}
-          <span>{job.output_kind === 'zip' ? 'Download ZIP' : 'Download MP4'}</span>
+          <span>
+            {#if job.output_kind === 'zip'}
+              Download ZIP
+            {:else if job.audio_only}
+              Download {fileExtUpper(job.output_filename) || 'Audio'}
+            {:else}
+              Download MP4
+            {/if}
+          </span>
         </a>
       </div>
     </div>
@@ -261,7 +298,7 @@
   {#if job.items.length > 0}
     <div class="items-wrap">
       <div class="items-head">
-        <span>Video</span>
+        <span>{job.audio_only ? 'Audio' : 'Video'}</span>
         <span>Status &amp; Output</span>
       </div>
       <ul class="items-list">
@@ -284,7 +321,7 @@
                       ></div>
                     </div>
                     <span class="item-pct mono">
-                      {item.status === 'downloading' ? 'DL' : 'MP4'}
+                      {item.status === 'downloading' ? 'DL' : job.audio_only ? 'AUD' : 'MP4'}
                       {pct !== null ? ` ${Math.round(pct)}%` : ''}
                     </span>
                   </div>
@@ -301,14 +338,19 @@
             <div class="item-right mono">
               {#if item.status === 'ready'}
                 <span class="badge badge-ok">{formatBytes(item.output_size_bytes)}</span>
-                {#if item.encoder_used}
+                {#if job.audio_only && fileExtUpper(item.output_filename)}
+                  <span class="meta-pill">{fileExtUpper(item.output_filename)}</span>
+                {/if}
+                {#if item.encoder_used && !job.audio_only}
                   <span class="meta-pill">{itemEncoderShort(item.encoder_used)}</span>
                 {/if}
                 {#if item.audio_strategy}
                   <span class="meta-pill">
                     {item.audio_strategy === 'copy'
                       ? 'Audio copy'
-                      : `AAC ${item.audio_bitrate_kbps ?? ''}k`}
+                      : item.audio_bitrate_kbps !== null
+                        ? `AAC ${item.audio_bitrate_kbps}k`
+                        : 'AAC'}
                   </span>
                 {/if}
               {:else if item.status === 'failed'}
@@ -318,7 +360,7 @@
               {:else if item.status === 'downloading'}
                 <span class="badge badge-accent">Downloading</span>
               {:else if item.status === 'compressing'}
-                <span class="badge badge-accent">Compressing</span>
+                <span class="badge badge-accent">{job.audio_only ? 'Extracting' : 'Compressing'}</span>
               {:else}
                 <span class="badge badge-muted">Pending</span>
               {/if}

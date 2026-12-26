@@ -12,8 +12,15 @@ const WINDOWS_RESERVED: &[&str] = &[
 /// Sanitize an arbitrary video title into a safe `<stem>.mp4` filename.
 #[must_use]
 pub fn sanitize_mp4_filename(title: &str, fallback_id: &str) -> String {
+    sanitize_media_filename(title, fallback_id, "mp4")
+}
+
+/// Sanitize an arbitrary media title into a safe `<stem>.<ext>` filename.
+#[must_use]
+pub fn sanitize_media_filename(title: &str, fallback_id: &str, ext: &str) -> String {
     let stem = sanitize_stem(title, fallback_id);
-    format!("{stem}.mp4")
+    let safe_ext = sanitize_extension(ext);
+    format!("{stem}.{safe_ext}")
 }
 
 /// Sanitize an arbitrary filename stem, stripping path separators, control chars,
@@ -85,28 +92,62 @@ pub fn sanitize_stem(title: &str, fallback_id: &str) -> String {
 }
 
 /// Produce a collision-free MP4 filename given an already-used set of lowercase names.
+#[must_use]
 pub fn unique_mp4_filename(title: &str, fallback_id: &str, used_lower: &mut HashSet<String>) -> String {
+    unique_media_filename(title, fallback_id, "mp4", used_lower)
+}
+
+/// Produce a collision-free `<stem>.<ext>` filename given an already-used set of lowercase names.
+#[must_use]
+pub fn unique_media_filename(
+    title: &str,
+    fallback_id: &str,
+    ext: &str,
+    used_lower: &mut HashSet<String>,
+) -> String {
     let base_stem = sanitize_stem(title, fallback_id);
-    let candidate = format!("{base_stem}.mp4");
+    let safe_ext = sanitize_extension(ext);
+    let candidate = format!("{base_stem}.{safe_ext}");
     if used_lower.insert(candidate.to_ascii_lowercase()) {
         return candidate;
     }
 
     for index in 2..10_000 {
-        let numbered = format!("{base_stem} ({index}).mp4");
+        let numbered = format!("{base_stem} ({index}).{safe_ext}");
         if used_lower.insert(numbered.to_ascii_lowercase()) {
             return numbered;
         }
     }
 
     let safe_id = sanitize_fallback_id(fallback_id);
-    let fallback = if safe_id.is_empty() {
-        format!("video-{}.mp4", used_lower.len() + 1)
+    let mut seq = used_lower.len() + 1;
+    loop {
+        let fallback = if safe_id.is_empty() {
+            format!("media-{seq}.{safe_ext}")
+        } else {
+            format!("media-{safe_id}-{seq}.{safe_ext}")
+        };
+        if used_lower.insert(fallback.to_ascii_lowercase()) {
+            return fallback;
+        }
+        seq += 1;
+    }
+}
+
+fn sanitize_extension(ext: &str) -> String {
+    let cleaned: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .take(8)
+        .collect();
+    if cleaned.is_empty() {
+        "bin".to_owned()
     } else {
-        format!("video-{safe_id}-{}.mp4", used_lower.len() + 1)
-    };
-    used_lower.insert(fallback.to_ascii_lowercase());
-    fallback
+        cleaned
+    }
 }
 
 fn sanitize_fallback_id(fallback_id: &str) -> String {
@@ -162,5 +203,14 @@ mod tests {
         assert_eq!(unique_mp4_filename("Demo Clip", "1", &mut used), "Demo Clip.mp4");
         assert_eq!(unique_mp4_filename("demo clip", "2", &mut used), "demo clip (2).mp4");
         assert_eq!(unique_mp4_filename("Demo Clip", "3", &mut used), "Demo Clip (3).mp4");
+    }
+
+    #[test]
+    fn supports_audio_extensions_and_deduplicates() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_media_filename("Podcast Ep 1", "1", "M4A", &mut used), "Podcast Ep 1.m4a");
+        assert_eq!(unique_media_filename("podcast ep 1", "2", ".m4a", &mut used), "podcast ep 1 (2).m4a");
+        assert_eq!(unique_media_filename("Podcast Ep 1", "3", "opus", &mut used), "Podcast Ep 1.opus");
+        assert_eq!(sanitize_media_filename("bad/name", "x", "../mp3!"), "bad name.mp3");
     }
 }
