@@ -25,8 +25,8 @@ if ! docker network inspect tydl_ingress >/dev/null 2>&1; then
   docker network create tydl_ingress >/dev/null
 fi
 
-echo "[deploy] Building ${IMAGE_TAG} (and tydl:latest)..."
-docker build -t "$IMAGE_TAG" -t "tydl:latest" "$REPO_ROOT"
+echo "[deploy] Building ${IMAGE_TAG} (and tydl:latest) with BuildKit parallelism..."
+DOCKER_BUILDKIT=1 docker build -t "$IMAGE_TAG" -t "tydl:latest" "$REPO_ROOT"
 
 echo "[deploy] Deploying stack '${STACK_NAME}' to Portainer..."
 python3 - "$PORTAINER_URL" "$TOKEN_FILE" "$STACK_NAME" "$REPO_ROOT/compose.yaml" "$IMAGE_TAG" <<'PY'
