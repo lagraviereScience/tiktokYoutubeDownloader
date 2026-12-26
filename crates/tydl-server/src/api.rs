@@ -38,6 +38,8 @@ pub struct CreateJobRequest {
     pub quality: QualityPreset,
     #[serde(default)]
     pub max_size_mb: Option<f64>,
+    #[serde(default)]
+    pub download_entire_playlist: bool,
 }
 
 /// Response payload returned by `POST /api/jobs`.
@@ -169,8 +171,35 @@ pub async fn create_job(
         ));
     }
 
-    let job = spawn_job(state, parsed.valid, req.quality, max_size_mb, warnings, queue_permit)
-        .map_err(AppError::Internal)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut final_links = Vec::with_capacity(parsed.valid.len());
+    let mut force_zip = false;
+    for mut link in parsed.valid {
+        if req.download_entire_playlist && link.playlist_id.is_some() {
+            if let Some(pid) = link.playlist_id.clone() {
+                link.kind = tydl_core::LinkKind::Playlist;
+                link.canonical_url = format!("https://www.youtube.com/playlist?list={pid}");
+                link.id_hint = Some(pid);
+                force_zip = true;
+            }
+        } else if link.kind == tydl_core::LinkKind::Playlist {
+            force_zip = true;
+        }
+        if seen.insert(link.canonical_url.clone()) {
+            final_links.push(link);
+        }
+    }
+
+    let job = spawn_job(
+        state,
+        final_links,
+        req.quality,
+        max_size_mb,
+        warnings,
+        force_zip,
+        queue_permit,
+    )
+    .map_err(AppError::Internal)?;
     let download_token = job.token.clone();
 
     Ok((

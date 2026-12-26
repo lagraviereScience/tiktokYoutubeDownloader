@@ -90,6 +90,8 @@ pub struct ValidatedLink {
     pub platform: Platform,
     pub kind: LinkKind,
     pub id_hint: Option<String>,
+    #[serde(default)]
+    pub playlist_id: Option<String>,
 }
 
 /// A rejected input token with a clear user-facing reason.

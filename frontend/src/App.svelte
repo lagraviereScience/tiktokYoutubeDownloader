@@ -22,6 +22,7 @@
   let rawInput = $state('');
   let quality = $state<QualityPreset>('normal');
   let maxSizeRaw = $state('');
+  let downloadEntirePlaylist = $state(false);
   let wasmReady = $state(false);
   let health = $state<HealthInfo | null>(null);
 
@@ -83,9 +84,25 @@
     return `${mins}m ${String(secs).padStart(2, '0')}s left`;
   });
 
+  let hasEmbeddedPlaylist = $derived(
+    parsed.valid.some((l) => l.kind === 'video' && Boolean(l.playlist_id))
+  );
+
+  $effect(() => {
+    if (!hasEmbeddedPlaylist && downloadEntirePlaylist) {
+      downloadEntirePlaylist = false;
+    }
+  });
+
+  let wantsZip = $derived(
+    parsed.youtube_playlist_count > 0 || (downloadEntirePlaylist && hasEmbeddedPlaylist) || parsed.valid.length > 1
+  );
+
   let submitLabel = $derived.by(() => {
     if (submitting) return 'Starting…';
     if (isJobRunning) return 'Processing…';
+    if (downloadEntirePlaylist && hasEmbeddedPlaylist) return 'Download Playlist (ZIP)';
+    if (parsed.youtube_playlist_count > 0) return 'Download Playlist (ZIP)';
     if (parsed.valid.length === 1) return 'Download Now · 1 link';
     if (parsed.valid.length > 1) return `Download Now · ${parsed.valid.length} links`;
     return 'Download Now';
@@ -193,7 +210,12 @@
 
     submitting = true;
     try {
-      const result = await createJob(rawInput, quality, maxSizeValidation.value);
+      const result = await createJob(
+        rawInput,
+        quality,
+        maxSizeValidation.value,
+        downloadEntirePlaylist && hasEmbeddedPlaylist
+      );
       autoTriggeredFor = null;
       attachJob(result.job, result.download_token, true);
       await tick();
@@ -277,6 +299,7 @@
         {parsed}
         {wasmReady}
         disabled={submitting}
+        bind:downloadEntirePlaylist
         onPasteError={(msg) => (formError = msg)}
       />
 
@@ -300,6 +323,8 @@
         <span class="submit-meta">
           {#if isJobRunning}
             Job in progress below · Click Cancel to stop
+          {:else if wantsZip}
+            Multiple videos or playlist will deliver one ZIP archive
           {:else}
             Single video delivers MP4 · Multiple videos deliver one ZIP
           {/if}

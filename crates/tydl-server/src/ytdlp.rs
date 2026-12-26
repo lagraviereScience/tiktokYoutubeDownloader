@@ -278,14 +278,70 @@ where
         .await
         .map_err(|_| "Could not validate video host.".to_owned())??;
 
+    let format_candidates = [
+        format!("bv*[height<={max_height}]+ba/b[height<={max_height}]/b"),
+        format!(
+            "bv*[protocol^=m3u8][height<={max_height}]+ba[protocol^=m3u8]/bv*[protocol^=m3u8]+ba[protocol^=m3u8]/b[protocol^=m3u8]"
+        ),
+    ];
+
+    let mut last_err = "Failed to download video from source platform.".to_owned();
+    for (attempt, format_selector) in format_candidates.iter().enumerate() {
+        if attempt > 0 {
+            tracing::info!("direct HTTPS download returned HTTP 403; retrying with HLS (m3u8) fallback");
+            cleanup_source_files(work_dir).await;
+        }
+        match run_ytdlp_download_attempt(
+            ytdlp_bin,
+            ffmpeg_bin,
+            cache_dir,
+            url,
+            work_dir,
+            format_selector,
+            max_filesize_bytes,
+            timeout,
+            cancel,
+            &mut on_progress,
+        )
+        .await
+        {
+            Ok(path) => return Ok(path),
+            Err(DownloadAttemptError::Fatal(msg)) => return Err(msg),
+            Err(DownloadAttemptError::Retryable403(msg)) => {
+                last_err = msg;
+                continue;
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+enum DownloadAttemptError {
+    Retryable403(String),
+    Fatal(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_download_attempt<F>(
+    ytdlp_bin: &str,
+    ffmpeg_bin: &str,
+    cache_dir: &Path,
+    url: &str,
+    work_dir: &Path,
+    format_selector: &str,
+    max_filesize_bytes: u64,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: &mut F,
+) -> Result<PathBuf, DownloadAttemptError>
+where
+    F: FnMut(f32) + Send,
+{
     let output_template = work_dir.join("source.%(ext)s");
     let ffmpeg_dir = Path::new(ffmpeg_bin)
         .parent()
         .filter(|p| !p.as_os_str().is_empty());
-
-    let format_selector = format!(
-        "bv*[height<={max_height}]+ba/b[height<={max_height}]/b"
-    );
     let max_filesize_arg = format!("{}M", (max_filesize_bytes / 1_000_000).max(1));
 
     let mut cmd = Command::new(ytdlp_bin);
@@ -316,7 +372,7 @@ where
         "--merge-output-format",
         "mkv",
         "-f",
-        &format_selector,
+        format_selector,
         "-o",
     ]);
     cmd.arg(&output_template);
@@ -333,17 +389,17 @@ where
 
     let mut child = cmd.spawn().map_err(|e| {
         tracing::error!(error = %e, "failed to launch yt-dlp download");
-        "Video downloader is temporarily unavailable.".to_owned()
+        DownloadAttemptError::Fatal("Video downloader is temporarily unavailable.".to_owned())
     })?;
 
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "Failed to capture downloader output.".to_owned())?;
+        .ok_or_else(|| DownloadAttemptError::Fatal("Failed to capture downloader output.".to_owned()))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "Failed to capture downloader diagnostics.".to_owned())?;
+        .ok_or_else(|| DownloadAttemptError::Fatal("Failed to capture downloader diagnostics.".to_owned()))?;
 
     let stderr_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
@@ -371,11 +427,11 @@ where
             tokio::select! {
                 _ = cancel.cancelled() => {
                     terminate_child(&mut child).await;
-                    return Err("Cancelled".to_owned());
+                    return Err(DownloadAttemptError::Fatal("Cancelled".to_owned()));
                 }
                 _ = &mut deadline => {
                     terminate_child(&mut child).await;
-                    return Err("Download timed out.".to_owned());
+                    return Err(DownloadAttemptError::Fatal("Download timed out.".to_owned()));
                 }
                 read_res = stdout_reader.read_until(b'\n', &mut line_buf) => match read_res {
                     Ok(0) | Err(_) => {
@@ -393,16 +449,16 @@ where
             tokio::select! {
                 _ = cancel.cancelled() => {
                     terminate_child(&mut child).await;
-                    return Err("Cancelled".to_owned());
+                    return Err(DownloadAttemptError::Fatal("Cancelled".to_owned()));
                 }
                 _ = &mut deadline => {
                     terminate_child(&mut child).await;
-                    return Err("Download timed out.".to_owned());
+                    return Err(DownloadAttemptError::Fatal("Download timed out.".to_owned()));
                 }
                 wait_res = child.wait() => {
                     break wait_res.map_err(|e| {
                         tracing::error!(error = %e, "yt-dlp wait failed");
-                        "Video downloader exited unexpectedly.".to_owned()
+                        DownloadAttemptError::Fatal("Video downloader exited unexpectedly.".to_owned())
                     })?;
                 }
             }
@@ -411,13 +467,29 @@ where
 
     let stderr_text = stderr_task.await.unwrap_or_default();
     if !status.success() {
+        let lower = stderr_text.to_lowercase();
         tracing::warn!(exit = ?status.code(), detail = %stderr_text.chars().take(400).collect::<String>(), "yt-dlp download failed");
-        return Err(friendly_ytdlp_error(stderr_text.as_bytes()));
+        let friendly = friendly_ytdlp_error(stderr_text.as_bytes());
+        if lower.contains("403") || lower.contains("forbidden") {
+            return Err(DownloadAttemptError::Retryable403(friendly));
+        }
+        return Err(DownloadAttemptError::Fatal(friendly));
     }
 
-    find_downloaded_source(work_dir)
-        .await
-        .ok_or_else(|| "Download completed but no valid media file was produced.".to_owned())
+    find_downloaded_source(work_dir).await.ok_or_else(|| {
+        DownloadAttemptError::Fatal("Download completed but no valid media file was produced.".to_owned())
+    })
+}
+
+async fn cleanup_source_files(work_dir: &Path) {
+    if let Ok(mut dir) = tokio::fs::read_dir(work_dir).await {
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("source.") {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
 }
 
 /// Configure isolated process environment and process group for safe cancellation.

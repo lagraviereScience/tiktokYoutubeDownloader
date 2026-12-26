@@ -13,7 +13,7 @@ Portainer stack: **`media_youtube_tiktok_download`**
 - **Shared Core (`crates/tydl-core`):** Pure Rust URL parser/validator, safe filename sanitizer, and audio-first MP4 bitrate/size-budget calculator
 - **WebAssembly (`crates/tydl-wasm`):** Compiles `tydl-core` via `wasm-pack` for instant client-side parsing, deduplication, and size-budget hints
 - **Frontend (`frontend/`):** Svelte 5 + TypeScript + Vite with self-hosted `Archivo`, `Public Sans`, and `JetBrains Mono` fonts
-- **Media Pipeline:** `yt-dlp` (pinned `2026.03.17` with SHA-256 verification and `--js-runtimes node`) + `ffmpeg` 7.x (`h264_nvenc` with automatic `libx264` CPU fallback)
+- **Media Pipeline:** `yt-dlp` (pinned `2026.12.12` with SHA-256 verification, `--js-runtimes node`, and automatic HLS `m3u8` fallback on HTTP 403) + `ffmpeg` 7.x (`h264_nvenc` with automatic `libx264` CPU fallback)
 - **Reverse Proxy:** Existing Traefik (`websecure` / `myresolver`) over dedicated external network `tydl_ingress`
 - **Optional Invidious Integration:** Connects via internal `http://invidious:3000` (`invidious_ingress`) → fallback `https://youtube.kouskous.stream` → automatic seamless fallback to `yt-dlp`
 
@@ -23,7 +23,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full architecture diagrams 
 
 ## Key Features
 
-- **Link Area:** Paste one URL, comma-separated URLs, or newline-separated URLs (supports `youtube.com/watch`, `youtu.be`, `shorts`, `playlist?list=`, `youtube.kouskous.stream`, `tiktok.com/@user/video/`, `vm.tiktok.com`, `vt.tiktok.com`, `tiktok.com/t/`).
+- **Link Area:** Paste one URL, comma-separated URLs, or newline-separated URLs (supports `youtube.com/watch`, `youtu.be`, `shorts`, `playlist?list=`, `youtube.kouskous.stream`, `tiktok.com/@user/video/`, `vm.tiktok.com`, `vt.tiktok.com`, `tiktok.com/t/`). When a video URL also includes a `list=` parameter, a prompt appears under the Link Area offering to download the entire playlist as a single ZIP archive.
 - **Quality Presets:** `Small` (480p max), `Normal` (720p max), `High` (1080p max). Never upscales beyond source resolution.
 - **Strict Max Size per Video (MB):** Uses conservative decimal MB (`1,000,000` bytes/MB), reserves container overhead and audio bitrate first, verifies actual output bytes on disk, retries with exact 2-pass `libx264` if needed, and reports infeasibility clearly instead of exceeding the cap.
 - **GPU Acceleration + CPU Fallback:** Real 1-frame `256×144` `h264_nvenc` encode probe at startup (`NVIDIA_DRIVER_CAPABILITIES=video`). Any runtime GPU failure automatically falls back to CPU `libx264` without failing the job.

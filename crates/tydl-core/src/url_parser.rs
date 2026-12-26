@@ -144,36 +144,35 @@ fn parse_youtube_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLin
         if !is_valid_youtube_video_id(video_id) {
             return Err("Invalid youtu.be video link".to_owned());
         }
-        // Treat bare video URL as a single video even if share param ?list= is absent;
-        // if explicit list param is present and valid, canonicalize video URL cleanly.
+        let query_list = query_param(parsed, "list").filter(|id| is_valid_youtube_playlist_id(id));
         return Ok(ValidatedLink {
             raw: raw.to_owned(),
             canonical_url: format!("https://www.youtube.com/watch?v={video_id}"),
             platform: Platform::YouTube,
             kind: LinkKind::Video,
             id_hint: Some(video_id.to_owned()),
+            playlist_id: query_list,
         });
     }
 
     let query_v = query_param(parsed, "v");
-    let query_list = query_param(parsed, "list");
+    let query_list = query_param(parsed, "list").filter(|id| is_valid_youtube_playlist_id(id));
 
     // Explicit playlist page: /playlist?list=...
     if path == "/playlist" {
         let list_id = query_list
-            .filter(|id| is_valid_youtube_playlist_id(id))
             .ok_or_else(|| "YouTube playlist URL is missing a valid list ID".to_owned())?;
         return Ok(ValidatedLink {
             raw: raw.to_owned(),
             canonical_url: format!("https://www.youtube.com/playlist?list={list_id}"),
             platform: Platform::YouTube,
             kind: LinkKind::Playlist,
-            id_hint: Some(list_id),
+            id_hint: Some(list_id.clone()),
+            playlist_id: Some(list_id),
         });
     }
 
-    // Standard watch URL: /watch?v=... (if list= is also present without index preference,
-    // honor the specific video when v= is provided unless user pasted /playlist)
+    // Standard watch URL: /watch?v=... (preserves optional `list=` playlist_id so UI can prompt).
     if path == "/watch" {
         if let Some(video_id) = query_v {
             if !is_valid_youtube_video_id(&video_id) {
@@ -185,18 +184,18 @@ fn parse_youtube_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLin
                 platform: Platform::YouTube,
                 kind: LinkKind::Video,
                 id_hint: Some(video_id),
+                playlist_id: query_list,
             });
         }
         if let Some(list_id) = query_list {
-            if is_valid_youtube_playlist_id(&list_id) {
-                return Ok(ValidatedLink {
-                    raw: raw.to_owned(),
-                    canonical_url: format!("https://www.youtube.com/playlist?list={list_id}"),
-                    platform: Platform::YouTube,
-                    kind: LinkKind::Playlist,
-                    id_hint: Some(list_id),
-                });
-            }
+            return Ok(ValidatedLink {
+                raw: raw.to_owned(),
+                canonical_url: format!("https://www.youtube.com/playlist?list={list_id}"),
+                platform: Platform::YouTube,
+                kind: LinkKind::Playlist,
+                id_hint: Some(list_id.clone()),
+                playlist_id: Some(list_id),
+            });
         }
         return Err("YouTube watch URL is missing a video or playlist ID".to_owned());
     }
@@ -214,6 +213,7 @@ fn parse_youtube_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLin
                 platform: Platform::YouTube,
                 kind: LinkKind::Video,
                 id_hint: Some(video_id.to_owned()),
+                playlist_id: query_list,
             });
         }
     }
@@ -239,6 +239,7 @@ fn parse_tiktok_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLink
             platform: Platform::TikTok,
             kind: LinkKind::Video,
             id_hint: Some(code.to_owned()),
+            playlist_id: None,
         });
     }
 
@@ -253,6 +254,7 @@ fn parse_tiktok_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLink
             platform: Platform::TikTok,
             kind: LinkKind::Video,
             id_hint: Some(code.to_owned()),
+            playlist_id: None,
         });
     }
 
@@ -272,6 +274,7 @@ fn parse_tiktok_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLink
             platform: Platform::TikTok,
             kind: LinkKind::Video,
             id_hint: Some(id.to_owned()),
+            playlist_id: None,
         });
     }
 
@@ -285,6 +288,7 @@ fn parse_tiktok_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLink
                 platform: Platform::TikTok,
                 kind: LinkKind::Video,
                 id_hint: Some(id.to_owned()),
+                playlist_id: None,
             });
         }
     }
@@ -298,6 +302,7 @@ fn parse_tiktok_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLink
                 platform: Platform::TikTok,
                 kind: LinkKind::Video,
                 id_hint: Some(id.to_owned()),
+                playlist_id: None,
             });
         }
     }
@@ -311,6 +316,7 @@ fn parse_tiktok_url(raw: &str, host: &str, parsed: &Url) -> Result<ValidatedLink
                 platform: Platform::TikTok,
                 kind: LinkKind::Video,
                 id_hint: Some(id.to_owned()),
+                playlist_id: None,
             });
         }
     }
@@ -407,6 +413,27 @@ mod tests {
         assert_eq!(res.valid.len(), 1);
         assert_eq!(res.youtube_playlist_count, 1);
         assert_eq!(res.valid[0].kind, LinkKind::Playlist);
+        assert_eq!(
+            res.valid[0].playlist_id.as_deref(),
+            Some("PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf")
+        );
+    }
+
+    #[test]
+    fn preserves_playlist_id_on_watch_url() {
+        let res = parse_links(
+            "https://www.youtube.com/watch?v=_grVlDDGSHg&list=PL2F9DD46F3DBE6176&index=1",
+        );
+        assert_eq!(res.valid.len(), 1);
+        assert_eq!(res.valid[0].kind, LinkKind::Video);
+        assert_eq!(
+            res.valid[0].playlist_id.as_deref(),
+            Some("PL2F9DD46F3DBE6176")
+        );
+        assert_eq!(
+            res.valid[0].canonical_url,
+            "https://www.youtube.com/watch?v=_grVlDDGSHg"
+        );
     }
 
     #[test]

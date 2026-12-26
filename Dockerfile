@@ -47,8 +47,8 @@ RUN npm run check && npm run build
 # ---------------------------------------------------------------------------
 FROM debian:trixie-slim AS runtime
 
-ARG YTDLP_VERSION=2026.03.17
-ARG YTDLP_SHA256=3bda0968a01cde70d26720653003b28553c71be14dcb2e5f4c24e9921fdad745
+ARG YTDLP_VERSION=2026.12.12
+ARG YTDLP_SHA256=64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TYDL_BIND_ADDR=0.0.0.0:8080 \

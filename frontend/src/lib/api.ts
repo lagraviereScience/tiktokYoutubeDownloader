@@ -53,7 +53,8 @@ export async function fetchHealth(): Promise<HealthInfo> {
 export async function createJob(
   input: string,
   quality: QualityPreset,
-  maxSizeMb: number | null
+  maxSizeMb: number | null,
+  downloadEntirePlaylist = false
 ): Promise<CreateJobResult> {
   const res = await fetch('/api/jobs', {
     method: 'POST',
@@ -61,7 +62,8 @@ export async function createJob(
     body: JSON.stringify({
       input,
       quality,
-      max_size_mb: maxSizeMb
+      max_size_mb: maxSizeMb,
+      download_entire_playlist: downloadEntirePlaylist
     })
   });
 

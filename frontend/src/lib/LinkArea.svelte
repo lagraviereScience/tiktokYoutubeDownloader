@@ -1,19 +1,34 @@
 <script lang="ts">
   import type { ParsedInput } from './types';
-  import { iconClear, iconClipboard, iconAlert } from './icons';
+  import { iconArchive, iconClear, iconClipboard, iconAlert } from './icons';
 
   interface Props {
     value: string;
     parsed: ParsedInput;
     wasmReady: boolean;
     disabled?: boolean;
+    downloadEntirePlaylist: boolean;
     onPasteError?: (msg: string) => void;
   }
 
-  let { value = $bindable(), parsed, wasmReady, disabled = false, onPasteError }: Props = $props();
+  let {
+    value = $bindable(),
+    parsed,
+    wasmReady,
+    disabled = false,
+    downloadEntirePlaylist = $bindable(),
+    onPasteError
+  }: Props = $props();
 
   let hasInput = $derived(value.trim().length > 0);
   let totalValid = $derived(parsed.valid.length);
+  let playlistRefLinks = $derived(
+    parsed.valid.filter((l) => l.kind === 'video' && Boolean(l.playlist_id))
+  );
+  let hasEmbeddedPlaylist = $derived(playlistRefLinks.length > 0);
+  let distinctPlaylistCount = $derived(
+    new Set(playlistRefLinks.map((l) => l.playlist_id)).size
+  );
 
   async function handlePaste() {
     try {
@@ -91,6 +106,35 @@
       </div>
     </div>
   </div>
+
+  {#if hasInput && hasEmbeddedPlaylist}
+    <div
+      class="playlist-prompt"
+      class:is-selected={downloadEntirePlaylist}
+      role="status"
+      aria-live="polite"
+    >
+      <div class="playlist-copy">
+        <span class="playlist-icon">{@html iconArchive}</span>
+        <span>
+          {#if downloadEntirePlaylist}
+            Entire playlist selected ({distinctPlaylistCount} playlist{distinctPlaylistCount > 1 ? 's' : ''}) — all videos will be packaged into one ZIP.
+          {:else}
+            Playlist detected in this link. Download the entire playlist as a ZIP?
+          {/if}
+        </span>
+      </div>
+      <button
+        type="button"
+        class={downloadEntirePlaylist ? 'btn-ghost playlist-toggle' : 'btn-playlist'}
+        aria-pressed={downloadEntirePlaylist}
+        onclick={() => (downloadEntirePlaylist = !downloadEntirePlaylist)}
+        {disabled}
+      >
+        {downloadEntirePlaylist ? 'Single video only' : 'Download entire playlist'}
+      </button>
+    </div>
+  {/if}
 
   {#if hasInput && parsed.invalid.length > 0}
     <ul class="invalid-list" aria-label="Invalid links">
@@ -243,6 +287,68 @@
     align-items: center;
     gap: 0.4rem;
     margin-left: auto;
+  }
+
+  .playlist-prompt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.65rem 0.85rem;
+    border: 1px solid var(--color-accent-border);
+    border-radius: var(--radius-control);
+    background: var(--color-accent-soft);
+    color: var(--color-ink);
+    font-size: 0.8125rem;
+    flex-wrap: wrap;
+    transition: background-color 160ms var(--ease-out-expo), border-color 160ms var(--ease-out-expo);
+  }
+
+  .playlist-prompt.is-selected {
+    border-color: var(--color-ok-border);
+    background: var(--color-ok-soft);
+    color: #065f46;
+  }
+
+  .playlist-copy {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+
+  .playlist-icon {
+    display: inline-flex;
+    color: var(--color-accent);
+    flex-shrink: 0;
+  }
+
+  .playlist-prompt.is-selected .playlist-icon {
+    color: var(--color-ok);
+  }
+
+  .btn-playlist {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    padding: 0 0.75rem;
+    border: 1px solid var(--color-accent);
+    border-radius: var(--radius-chip);
+    background: var(--color-accent);
+    color: #ffffff;
+    font-size: 0.78125rem;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: background-color 150ms var(--ease-out-expo), border-color 150ms var(--ease-out-expo);
+  }
+
+  .btn-playlist:hover:not(:disabled) {
+    background: var(--color-accent-hover);
+    border-color: var(--color-accent-hover);
+  }
+
+  .playlist-toggle {
+    white-space: nowrap;
   }
 
   .invalid-list {

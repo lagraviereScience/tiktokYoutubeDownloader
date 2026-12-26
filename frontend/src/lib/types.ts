@@ -33,6 +33,7 @@ export interface ValidatedLink {
   platform: Platform;
   kind: LinkKind;
   id_hint: string | null;
+  playlist_id: string | null;
 }
 
 export interface InvalidLink {

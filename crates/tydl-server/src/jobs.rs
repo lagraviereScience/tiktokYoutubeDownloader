@@ -29,6 +29,7 @@ pub fn spawn_job(
     quality: QualityPreset,
     max_size_mb: Option<f64>,
     warnings: Vec<String>,
+    force_zip: bool,
     queue_permit: OwnedSemaphorePermit,
 ) -> Result<JobRecord, String> {
     let job_id = Uuid::new_v4().to_string();
@@ -74,7 +75,7 @@ pub fn spawn_job(
         let total_timeout = Duration::from_secs(state.config.job_timeout_seconds);
         let run_res = tokio::time::timeout(
             total_timeout,
-            execute_job(&state, &mut job_state, links, &cancel, &cancel_flag),
+            execute_job(&state, &mut job_state, links, force_zip, &cancel, &cancel_flag),
         )
         .await;
 
@@ -102,6 +103,7 @@ async fn execute_job(
     state: &AppState,
     job: &mut JobRecord,
     links: Vec<ValidatedLink>,
+    force_zip: bool,
     cancel: &CancellationToken,
     cancel_flag: &Arc<AtomicBool>,
 ) {
@@ -390,7 +392,7 @@ async fn execute_job(
         return;
     }
 
-    if successful_files.len() == 1 {
+    if successful_files.len() == 1 && !force_zip {
         let (filename, path) = &successful_files[0];
         let size = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
         job.output_filename = Some(filename.clone());
