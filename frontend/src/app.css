@@ -237,7 +237,21 @@ button:disabled {
   animation: progress-sweep 0.9s linear infinite;
 }
 
+@keyframes tydl-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tydl-spin {
+  animation: tydl-rotate 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .tydl-spin {
+    animation: none;
+  }
   .progress-fill.is-indeterminate {
     animation: none;
   }

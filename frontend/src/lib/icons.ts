@@ -42,3 +42,7 @@ export const iconArchive = `<svg width="16" height="16" viewBox="0 0 24 24" fill
   <path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/>
   <path d="M10 12h4"/>
 </svg>`;
+
+export const iconSpinner = `<svg class="tydl-spin" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+  <path d="M12 3a9 9 0 1 0 9 9"/>
+</svg>`;

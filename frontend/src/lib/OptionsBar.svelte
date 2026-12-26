@@ -94,21 +94,29 @@
     align-items: start;
   }
 
+  .option-label {
+    display: block;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--color-ink);
+    padding: 0;
+    margin: 0 0 0.5rem;
+  }
+
   .option-group {
     border: 0;
     padding: 0;
     margin: 0;
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
   }
 
-  .option-label {
-    font-size: 0.8125rem;
-    font-weight: 600;
-    line-height: 1.35;
-    color: var(--color-ink);
-    padding: 0;
+  .option-note {
+    margin: 0.5rem 0 0;
+    font-size: 0.76rem;
+    color: var(--color-ink-subtle);
+    line-height: 1.4;
   }
 
   .label-optional {
@@ -225,13 +233,6 @@
     color: var(--color-ink-muted);
     font-size: 0.8125rem;
     font-weight: 500;
-  }
-
-  .option-note {
-    margin: 0;
-    font-size: 0.76rem;
-    color: var(--color-ink-subtle);
-    line-height: 1.4;
   }
 
   .note-danger {

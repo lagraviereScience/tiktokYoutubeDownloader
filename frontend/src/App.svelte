@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import LinkArea from './lib/LinkArea.svelte';
   import OptionsBar from './lib/OptionsBar.svelte';
   import ProgressView from './lib/ProgressView.svelte';
@@ -16,7 +16,7 @@
     subscribeJobEvents
   } from './lib/api';
   import { emptyParsedInput, initWasm, parseLinks, validateMaxSize } from './lib/wasm';
-  import { iconAlert, iconBrandMark, iconDownload } from './lib/icons';
+  import { iconAlert, iconBrandMark, iconDownload, iconSpinner } from './lib/icons';
   import type { HealthInfo, JobRecord, QualityPreset } from './lib/types';
 
   let rawInput = $state('');
@@ -30,6 +30,7 @@
 
   let activeJob = $state<JobRecord | null>(null);
   let activeToken = $state<string | null>(null);
+  let progressContainer = $state<HTMLDivElement | null>(null);
   let sseConnected = $state(true);
   let autoTriggeredFor = $state<string | null>(null);
   let nowMs = $state(Date.now());
@@ -54,8 +55,18 @@
     return { ok: check.ok, value: check.ok ? mb : null, error: check.error };
   });
 
+  let isJobRunning = $derived(
+    activeJob !== null &&
+      (activeJob.stage === 'queued' ||
+        activeJob.stage === 'resolving_urls' ||
+        activeJob.stage === 'extracting_playlists' ||
+        activeJob.stage === 'downloading' ||
+        activeJob.stage === 'compressing' ||
+        activeJob.stage === 'packaging_zip')
+  );
+
   let canSubmit = $derived(
-    !submitting && parsed.valid.length > 0 && maxSizeValidation.ok
+    !submitting && !isJobRunning && parsed.valid.length > 0 && maxSizeValidation.ok
   );
 
   let downloadUrl = $derived(
@@ -74,6 +85,7 @@
 
   let submitLabel = $derived.by(() => {
     if (submitting) return 'Starting…';
+    if (isJobRunning) return 'Processing…';
     if (parsed.valid.length === 1) return 'Download Now · 1 link';
     if (parsed.valid.length > 1) return `Download Now · ${parsed.valid.length} links`;
     return 'Download Now';
@@ -126,6 +138,7 @@
       job.id,
       token,
       (updated) => {
+        const prevStage = activeJob?.stage;
         activeJob = updated;
         if (
           allowAutoDownload &&
@@ -134,6 +147,9 @@
           autoTriggeredFor !== updated.id
         ) {
           triggerBrowserDownload(updated.id, token, updated.output_filename);
+          if (prevStage !== updated.stage) {
+            progressContainer?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
         }
       },
       (connected) => {
@@ -180,6 +196,8 @@
       const result = await createJob(rawInput, quality, maxSizeValidation.value);
       autoTriggeredFor = null;
       attachJob(result.job, result.download_token, true);
+      await tick();
+      progressContainer?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (err) {
       formError = err instanceof Error ? err.message : 'Unable to start download job.';
     } finally {
@@ -280,26 +298,37 @@
 
       <div class="submit-row">
         <span class="submit-meta">
-          Single video delivers MP4 · Multiple videos deliver one ZIP
+          {#if isJobRunning}
+            Job in progress below · Click Cancel to stop
+          {:else}
+            Single video delivers MP4 · Multiple videos deliver one ZIP
+          {/if}
         </span>
-        <button type="submit" class="btn-primary submit-btn" disabled={!canSubmit}>
-          {@html iconDownload}
+        <button
+          type="submit"
+          class="btn-primary submit-btn"
+          disabled={!canSubmit}
+          aria-busy={submitting || isJobRunning}
+        >
+          {@html submitting || isJobRunning ? iconSpinner : iconDownload}
           <span>{submitLabel}</span>
         </button>
       </div>
     </form>
 
     {#if activeJob && activeToken}
-      <ProgressView
-        job={activeJob}
-        {downloadUrl}
-        {sseConnected}
-        {remainingText}
-        autoTriggered={autoTriggeredFor === activeJob.id}
-        onCancel={handleCancel}
-        onReset={handleReset}
-        onManualDownload={handleManualDownload}
-      />
+      <div bind:this={progressContainer} class="progress-anchor">
+        <ProgressView
+          job={activeJob}
+          {downloadUrl}
+          {sseConnected}
+          {remainingText}
+          autoTriggered={autoTriggeredFor === activeJob.id}
+          onCancel={handleCancel}
+          onReset={handleReset}
+          onManualDownload={handleManualDownload}
+        />
+      </div>
     {/if}
   </main>
 
@@ -480,6 +509,10 @@
 
   .submit-btn {
     min-width: 210px;
+  }
+
+  .progress-anchor {
+    scroll-margin-top: 1rem;
   }
 
   .footer {
