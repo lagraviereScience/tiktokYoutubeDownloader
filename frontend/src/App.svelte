@@ -3,6 +3,7 @@
   import LinkArea from './lib/LinkArea.svelte';
   import ModeTabs, { type InterfaceMode } from './lib/ModeTabs.svelte';
   import OptionsBar from './lib/OptionsBar.svelte';
+  import PrivacyLegalView from './lib/PrivacyLegalView.svelte';
   import ProgressView from './lib/ProgressView.svelte';
   import ThemeSelector from './lib/ThemeSelector.svelte';
   import {
@@ -33,6 +34,7 @@
   import type { HealthInfo, JobRecord, QualityPreset } from './lib/types';
 
   let mode = $state<InterfaceMode>('basic');
+  let showLegal = $state(false);
   let initialStoredMode = loadStoredAppearanceMode();
   let appearanceMode = $state<AppearanceMode>(initialStoredMode ?? getSystemAppearanceMode());
   let hasExplicitMode = $state(initialStoredMode !== null);
@@ -53,10 +55,23 @@
   let autoTriggeredFor = $state<string | null>(null);
   let nowMs = $state(Date.now());
 
+  const LEGAL_HASHES = new Set([
+    '#privacy-legal',
+    '#privacy-notice',
+    '#cookies-storage',
+    '#global-rights',
+    '#about-project',
+    '#open-source'
+  ]);
+
   let unsubSse: (() => void) | null = null;
   let unsubSystemTheme: (() => void) | null = null;
   let tickTimer: number | undefined;
   let heartbeatTimer: number | undefined;
+
+  function syncLegalFromHash() {
+    showLegal = LEGAL_HASHES.has(window.location.hash);
+  }
 
   let parsed = $derived.by(() => {
     const _ready = wasmReady;
@@ -117,6 +132,10 @@
   });
 
   onMount(async () => {
+    syncLegalFromHash();
+    window.addEventListener('hashchange', syncLegalFromHash);
+    window.addEventListener('popstate', syncLegalFromHash);
+
     applyTheme(appearanceMode, colorTheme);
     unsubSystemTheme = subscribeSystemAppearance((sysMode) => {
       if (!hasExplicitMode) {
@@ -149,8 +168,27 @@
   onDestroy(() => {
     detachStreams();
     unsubSystemTheme?.();
+    window.removeEventListener('hashchange', syncLegalFromHash);
+    window.removeEventListener('popstate', syncLegalFromHash);
     if (tickTimer !== undefined) window.clearInterval(tickTimer);
   });
+
+  function openLegalView(event: MouseEvent) {
+    event.preventDefault();
+    showLegal = true;
+    if (window.location.hash !== '#privacy-legal') {
+      window.history.pushState(null, '', '#privacy-legal');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function closeLegalView() {
+    showLegal = false;
+    if (LEGAL_HASHES.has(window.location.hash)) {
+      window.history.pushState(null, '', window.location.pathname + window.location.search);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
 
   function handleSelectAppearance(next: AppearanceMode) {
     hasExplicitMode = true;
@@ -285,7 +323,7 @@
 
 <div class="page-shell">
   <header class="topbar">
-    <a href="/" class="brand" aria-label="TYDL Home">
+    <a href="/" class="brand" aria-label="TYDL Home" onclick={(e) => { if (showLegal) { e.preventDefault(); closeLegalView(); } }}>
       <span class="brand-mark">{@html iconBrandMark}</span>
       <span class="brand-word">TYDL</span>
     </a>
@@ -323,7 +361,13 @@
     </div>
   </header>
 
-  <main class="workspace" class:is-basic={mode === 'basic'}>
+  <main class="workspace" class:is-basic={mode === 'basic' && !showLegal}>
+    {#if showLegal}
+      <PrivacyLegalView
+        retentionMinutes={health?.limits.retention_minutes ?? 60}
+        onBack={closeLegalView}
+      />
+    {:else}
     <ModeTabs bind:mode disabled={submitting} />
 
     <div
@@ -429,6 +473,7 @@
         />
       </div>
     {/if}
+    {/if}
   </main>
 
   <footer class="footer">
@@ -468,6 +513,12 @@
     </div>
     <p class="footer-thanks">
       Made possible by amazing open-source projects and the communities behind them. <span role="img" aria-label="heart">❤️</span>
+      <span class="credit-sep" aria-hidden="true">·</span>
+      <a
+        href="#privacy-legal"
+        class="legal-link"
+        onclick={openLegalView}
+      >Privacy &amp; Legal</a>
     </p>
   </footer>
 </div>
@@ -731,6 +782,30 @@
     margin: 0;
     font-size: 0.74rem;
     color: var(--color-text-subtle);
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+  }
+
+  .legal-link {
+    color: var(--color-text-secondary);
+    text-decoration: underline;
+    text-decoration-color: var(--color-border-strong);
+    text-underline-offset: 3px;
+    border-radius: 3px;
+    transition: color 150ms var(--ease-out-expo), text-decoration-color 150ms var(--ease-out-expo);
+  }
+
+  .legal-link:hover {
+    color: var(--color-accent-text);
+    text-decoration-color: var(--color-accent-text);
+  }
+
+  .legal-link:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+    color: var(--color-accent-text);
   }
 
   @media (max-width: 640px) {
