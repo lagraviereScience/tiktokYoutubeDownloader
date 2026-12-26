@@ -432,10 +432,43 @@
   </main>
 
   <footer class="footer">
-    <span>
-      Files expire after {health?.limits.retention_minutes ?? 60} min and auto-extend while downloading.
-    </span>
-    <span class="mono">yt-dlp · FFmpeg · Rust/WASM</span>
+    <div class="footer-top">
+      <span>
+        Files expire after {health?.limits.retention_minutes ?? 60} min and auto-extend while downloading.
+      </span>
+      <nav class="credits mono" aria-label="Powered by open-source technologies">
+        <a
+          href="https://github.com/yt-dlp/yt-dlp"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="yt-dlp on GitHub (opens in a new tab)"
+        >yt-dlp</a>
+        <span class="credit-sep" aria-hidden="true">·</span>
+        <a
+          href="https://ffmpeg.org/"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="FFmpeg official website (opens in a new tab)"
+        >FFmpeg</a>
+        <span class="credit-sep" aria-hidden="true">·</span>
+        <a
+          href="https://www.rust-lang.org/"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="Rust official website (opens in a new tab)"
+        >Rust</a>
+        <span class="credit-sep" aria-hidden="true">/</span>
+        <a
+          href="https://webassembly.org/"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="WebAssembly official website (opens in a new tab)"
+        >WebAssembly</a>
+      </nav>
+    </div>
+    <p class="footer-thanks">
+      Made possible by amazing open-source projects and the communities behind them. <span role="img" aria-label="heart">❤️</span>
+    </p>
   </footer>
 </div>
 
@@ -649,12 +682,55 @@
     padding-top: 1rem;
     border-top: 1px solid var(--color-border);
     display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    font-size: 0.76rem;
+    color: var(--color-text-subtle);
+  }
+
+  .footer-top {
+    display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
-    font-size: 0.76rem;
-    color: var(--color-ink-subtle);
+    gap: 0.5rem 1rem;
     flex-wrap: wrap;
+  }
+
+  .credits {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+  }
+
+  .credits a {
+    color: var(--color-text-secondary);
+    text-decoration: underline;
+    text-decoration-color: var(--color-border-strong);
+    text-underline-offset: 3px;
+    border-radius: 3px;
+    transition: color 150ms var(--ease-out-expo), text-decoration-color 150ms var(--ease-out-expo);
+  }
+
+  .credits a:hover {
+    color: var(--color-accent-text);
+    text-decoration-color: var(--color-accent-text);
+  }
+
+  .credits a:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+    color: var(--color-accent-text);
+  }
+
+  .credit-sep {
+    color: var(--color-text-subtle);
+  }
+
+  .footer-thanks {
+    margin: 0;
+    font-size: 0.74rem;
+    color: var(--color-text-subtle);
   }
 
   @media (max-width: 640px) {
