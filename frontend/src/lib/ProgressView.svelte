@@ -379,7 +379,7 @@
   }
 
   .status-dot.is-active {
-    background: var(--color-accent);
+    background: var(--color-accent-strong);
   }
 
   .status-dot.is-ok {
@@ -445,7 +445,7 @@
     width: 100%;
     height: 3px;
     border-radius: 999px;
-    background: #e5e8ec;
+    background: var(--color-progress-track);
   }
 
   .step-item.is-done .step-marker {
@@ -453,7 +453,7 @@
   }
 
   .step-item.is-current .step-marker {
-    background: var(--color-accent);
+    background: var(--color-accent-strong);
   }
 
   .step-label {
@@ -467,7 +467,7 @@
   }
 
   .step-item.is-current .step-label {
-    color: var(--color-accent);
+    color: var(--color-accent-text);
     font-weight: 600;
   }
 
@@ -538,9 +538,9 @@
   }
 
   .notice-warn {
-    background: var(--color-warn-soft);
-    border: 1px solid var(--color-warn-border);
-    color: #92400e;
+    background: var(--color-warning-soft);
+    border: 1px solid var(--color-warning-border);
+    color: var(--color-warning-text);
   }
 
   .download-bar {
@@ -567,15 +567,17 @@
     width: 34px;
     height: 34px;
     border-radius: var(--radius-chip);
-    background: var(--color-ok);
-    color: #ffffff;
+    background: var(--color-success);
+    color: var(--color-success-contrast);
     display: grid;
     place-items: center;
     flex-shrink: 0;
   }
 
   .dl-icon.is-zip {
-    background: var(--color-accent);
+    background: var(--color-primary);
+    border: 1px solid var(--color-primary-border);
+    color: var(--color-primary-contrast);
   }
 
   .dl-filename {
@@ -589,7 +591,7 @@
   .dl-sub {
     margin: 0.15rem 0 0;
     font-size: 0.76rem;
-    color: #065f46;
+    color: var(--color-success-text);
   }
 
   .dl-btn {
@@ -637,7 +639,7 @@
     justify-content: space-between;
     gap: 1rem;
     padding: 0.85rem 1.375rem;
-    border-bottom: 1px solid #eceff2;
+    border-bottom: 1px solid var(--color-divider);
   }
 
   .item-row:last-child {
@@ -645,7 +647,7 @@
   }
 
   .item-row.is-failed {
-    background: #fffafa;
+    background: var(--color-error-row);
   }
 
   .item-main {
@@ -691,7 +693,7 @@
 
   .item-pct {
     font-size: 0.7rem;
-    color: var(--color-accent);
+    color: var(--color-accent-text);
     white-space: nowrap;
   }
 
@@ -732,7 +734,7 @@
 
   .badge-accent {
     background: var(--color-accent-soft);
-    color: var(--color-accent);
+    color: var(--color-accent-text);
     border-color: var(--color-accent-border);
   }
 

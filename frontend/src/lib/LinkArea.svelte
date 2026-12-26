@@ -99,7 +99,7 @@
         {#if !hasInput}
           <span class="chip-muted">
             {minimal
-              ? 'One link, commas, or new lines · playlists download in full'
+              ? 'Commas or new lines · playlists in full'
               : 'Separate multiple links with commas or new lines · playlists download in full'}
           </span>
         {:else}
@@ -191,8 +191,8 @@
   }
 
   .textarea-shell:focus-within {
-    border-color: var(--color-accent);
-    box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
+    border-color: var(--color-focus);
+    box-shadow: 0 0 0 3px var(--color-focus-ring);
   }
 
   .textarea-shell.has-error {
@@ -221,9 +221,9 @@
   }
 
   textarea::placeholder {
-    color: var(--color-ink-subtle);
+    color: var(--color-text-subtle);
     font-family: var(--font-sans);
-    opacity: 0.82;
+    opacity: 1;
   }
 
   textarea:focus {
@@ -277,7 +277,7 @@
 
   .chip-accent {
     background: var(--color-accent-soft);
-    color: var(--color-accent);
+    color: var(--color-accent-text);
     border-color: var(--color-accent-border);
   }
 
@@ -333,11 +333,11 @@
   }
 
   .invalid-reason {
-    color: #7f1d1d;
+    color: var(--color-error-text);
   }
 
   .invalid-more {
-    color: #7f1d1d;
+    color: var(--color-error-text);
     font-style: italic;
   }
 

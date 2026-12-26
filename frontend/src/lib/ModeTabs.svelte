@@ -99,15 +99,15 @@
   }
 
   .mode-tab:hover:not(:disabled):not(.is-active) {
-    color: var(--color-ink);
-    background: rgba(255, 255, 255, 0.65);
+    color: var(--color-text);
+    background: var(--color-surface-hover);
   }
 
   .mode-tab.is-active {
     background: var(--color-surface);
-    color: var(--color-accent);
+    color: var(--color-accent-text);
     border-color: var(--color-accent-border);
-    box-shadow: 0 1px 2px rgba(22, 26, 31, 0.06);
+    box-shadow: var(--shadow-control);
   }
 
   @media (max-width: 480px) {

@@ -2,7 +2,7 @@
 
 export const iconBrandMark = `<svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true">
   <rect width="32" height="32" rx="7" fill="currentColor"/>
-  <path d="M16 7.5v12m0 0-4.5-4.5M16 19.5l4.5-4.5M8.5 23.5h15" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M16 7.5v12m0 0-4.5-4.5M16 19.5l4.5-4.5M8.5 23.5h15" stroke="var(--color-accent-contrast)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>`;
 
 export const iconDownload = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -45,4 +45,13 @@ export const iconArchive = `<svg width="16" height="16" viewBox="0 0 24 24" fill
 
 export const iconSpinner = `<svg class="tydl-spin" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
   <path d="M12 3a9 9 0 1 0 9 9"/>
+</svg>`;
+
+export const iconSun = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <circle cx="12" cy="12" r="4"/>
+  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+</svg>`;
+
+export const iconMoon = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/>
 </svg>`;

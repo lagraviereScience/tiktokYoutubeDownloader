@@ -154,15 +154,15 @@
   }
 
   .seg-btn:hover:not(:disabled):not(.is-active) {
-    color: var(--color-ink);
-    background: rgba(255, 255, 255, 0.6);
+    color: var(--color-text);
+    background: var(--color-surface-hover);
   }
 
   .seg-btn.is-active {
     background: var(--color-surface);
-    color: var(--color-accent);
+    color: var(--color-accent-text);
     border-color: var(--color-accent-border);
-    box-shadow: 0 1px 2px rgba(22, 26, 31, 0.06);
+    box-shadow: var(--shadow-control);
   }
 
   .seg-title {
@@ -178,7 +178,7 @@
   }
 
   .seg-btn.is-active .seg-detail {
-    color: var(--color-accent);
+    color: var(--color-accent-text);
   }
 
   .size-input-wrap {
@@ -193,8 +193,8 @@
   }
 
   .size-input-wrap:focus-within {
-    border-color: var(--color-accent);
-    box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
+    border-color: var(--color-focus);
+    box-shadow: 0 0 0 3px var(--color-focus-ring);
   }
 
   .size-input-wrap.has-error {

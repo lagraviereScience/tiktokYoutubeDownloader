@@ -50,3 +50,18 @@ Two independent ECC reviews (`rust-reviewer` and `security-reviewer`) audited `s
 ### Remaining Documented Trade-Offs
 - No per-job active-item cap below the global `MAX_PARALLEL_DOWNLOADS=10` limit, so a single 10+ video playlist utilizes all 10 download slots when the server is idle.
 - `resolve_all_links` uses a total 180s wall-time budget across links; synthetic YouTube Mix/Radio playlists (`list=RD...`) expand up to `TYDL_MAX_PLAYLIST_ITEMS=30` like regular playlists (never silently truncated).
+
+## 5. Theme System & Customizable Appearance Review (2026-12-26)
+An independent ECC `typescript-reviewer` audited `theme-init.js`, `index.html`, `themes.css`, `app.css`, `theme.ts`, `ThemeSelector.svelte`, and all migrated Svelte components (`0 CRITICAL`, `4 HIGH`, `6 MEDIUM`, `5 LOW`).
+
+### Issues Resolved Before Deploy
+1. **Prototype-chain allowlist bypass (`theme-init.js`)** — Replaced plain object bracket lookups (`VALID_MODES[x]`) with `Object.prototype.hasOwnProperty.call(...)`.
+2. **Dark Violet `:hover` contrast (`themes.css`)** — Adjusted `--color-primary-hover` from `#8b5cf6` (`4.45:1`) to `#9466f7` (`4.93:1` with `#140d26`).
+3. **Non-text contrast < 3:1 in Light Yellow & Light Flash Green (`themes.css`, `app.css`, `ProgressView.svelte`, `App.svelte`)** — Added `--color-primary-border` and `--color-accent-strong` tokens (`#a16207` on Yellow, `#0b6b28` on Flash Green) for button borders, progress fills, active stepper markers, status dots, and brand-mark framing.
+4. **Dialog focus semantics (`ThemeSelector.svelte`)** — Switched to the WAI-ARIA Disclosure pattern (`aria-expanded`, conditional `aria-controls`, `onfocusout` close when tabbing out, capture-phase `pointerdown` outside click with `instanceof Node`, `Escape` focus return, `inset-inline-end: 0`, and `max-height` scrolling).
+5. **Placeholder opacity & indeterminate stripes (`LinkArea.svelte`, `themes.css`)** — Removed `opacity: 0.82` on `textarea::placeholder` (`opacity: 1`) so placeholders pass AA on all 14 palettes; darkened stripe colors on bright themes for clear sweep visibility; added `--color-success-contrast`; synced `<meta name="theme-color">` synchronously in `theme-init.js`.
+6. **Exact WCAG 2.1 verification across all 14 palettes** — `0` contrast failures across text, secondary text, subtle text on subtle surfaces, primary buttons (resting and hover), accent text, success icon contrast, and non-text `accent_strong/bg`.
+
+### Remaining Documented Notes
+- `theme.ts` maintains swatch preview hex values matching `themes.css` (`COLOR_THEMES`); keep both aligned when modifying palettes.
+- No explicit `"System / Auto"` reset button in the popover (users who never toggle Light/Dark continue tracking OS preference automatically).

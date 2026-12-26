@@ -4,6 +4,18 @@
   import ModeTabs, { type InterfaceMode } from './lib/ModeTabs.svelte';
   import OptionsBar from './lib/OptionsBar.svelte';
   import ProgressView from './lib/ProgressView.svelte';
+  import ThemeSelector from './lib/ThemeSelector.svelte';
+  import {
+    applyTheme,
+    getSystemAppearanceMode,
+    loadStoredAppearanceMode,
+    loadStoredColorTheme,
+    saveAppearanceMode,
+    saveColorTheme,
+    subscribeSystemAppearance,
+    type AppearanceMode,
+    type ColorThemeId
+  } from './lib/theme';
   import {
     buildDownloadUrl,
     cancelJob,
@@ -21,6 +33,10 @@
   import type { HealthInfo, JobRecord, QualityPreset } from './lib/types';
 
   let mode = $state<InterfaceMode>('basic');
+  let initialStoredMode = loadStoredAppearanceMode();
+  let appearanceMode = $state<AppearanceMode>(initialStoredMode ?? getSystemAppearanceMode());
+  let hasExplicitMode = $state(initialStoredMode !== null);
+  let colorTheme = $state<ColorThemeId>(loadStoredColorTheme());
   let rawInput = $state('');
   let quality = $state<QualityPreset>('normal');
   let maxSizeRaw = $state('');
@@ -38,6 +54,7 @@
   let nowMs = $state(Date.now());
 
   let unsubSse: (() => void) | null = null;
+  let unsubSystemTheme: (() => void) | null = null;
   let tickTimer: number | undefined;
   let heartbeatTimer: number | undefined;
 
@@ -100,6 +117,14 @@
   });
 
   onMount(async () => {
+    applyTheme(appearanceMode, colorTheme);
+    unsubSystemTheme = subscribeSystemAppearance((sysMode) => {
+      if (!hasExplicitMode) {
+        appearanceMode = sysMode;
+        applyTheme(appearanceMode, colorTheme);
+      }
+    });
+
     wasmReady = await initWasm();
 
     fetchHealth()
@@ -123,8 +148,22 @@
 
   onDestroy(() => {
     detachStreams();
+    unsubSystemTheme?.();
     if (tickTimer !== undefined) window.clearInterval(tickTimer);
   });
+
+  function handleSelectAppearance(next: AppearanceMode) {
+    hasExplicitMode = true;
+    appearanceMode = next;
+    saveAppearanceMode(next);
+    applyTheme(appearanceMode, colorTheme);
+  }
+
+  function handleSelectColorTheme(next: ColorThemeId) {
+    colorTheme = next;
+    saveColorTheme(next);
+    applyTheme(appearanceMode, colorTheme);
+  }
 
   function detachStreams() {
     unsubSse?.();
@@ -251,7 +290,7 @@
       <span class="brand-word">TYDL</span>
     </a>
 
-    <div class="readiness" aria-label="Server status">
+    <div class="readiness" aria-label="Server status and appearance">
       {#if health}
         <span
           class="status-pill mono"
@@ -275,6 +314,12 @@
       {:else}
         <span class="status-pill mono pill-muted">Checking…</span>
       {/if}
+      <ThemeSelector
+        mode={appearanceMode}
+        theme={colorTheme}
+        onSelectMode={handleSelectAppearance}
+        onSelectTheme={handleSelectColorTheme}
+      />
     </div>
   </header>
 
@@ -422,7 +467,9 @@
 
   .brand-mark {
     display: inline-flex;
-    color: var(--color-accent);
+    color: var(--color-primary);
+    border-radius: 6px;
+    box-shadow: inset 0 0 0 1px var(--color-primary-border);
   }
 
   .brand-word {
@@ -543,7 +590,7 @@
 
   .divider {
     height: 1px;
-    background: #e8ecf0;
+    background: var(--color-divider);
   }
 
   .form-error {
