@@ -12,6 +12,7 @@
     getSystemAppearanceMode,
     loadStoredAppearanceMode,
     loadStoredColorTheme,
+    preferredScrollBehavior,
     saveAppearanceMode,
     saveColorTheme,
     subscribeSystemAppearance,
@@ -57,16 +58,23 @@
   let health = $state<HealthInfo | null>(null);
 
   let submitting = $state(false);
+  let cancelling = $state(false);
   let formError = $state<string | null>(null);
+  let maxSizeBadInput = $state(false);
   let fallbackPending = $state(false);
   let fallbackError = $state<string | null>(null);
 
   let activeJob = $state<JobRecord | null>(null);
   let activeToken = $state<string | null>(null);
   let progressContainer = $state<HTMLDivElement | null>(null);
+  let progressViewRef: { focusHeading: () => void; focusAfterCancel: () => void } | null = null;
+  let linkAreaRef: { focusInput: () => void } | null = null;
+  let legalFooterLinkEl = $state<HTMLAnchorElement | null>(null);
+  let formErrorEl = $state<HTMLDivElement | null>(null);
   let sseConnected = $state(true);
   let autoTriggeredFor = $state<string | null>(null);
   let nowMs = $state(Date.now());
+  let disposed = false;
 
   const LEGAL_HASHES = new Set([
     '#privacy-legal',
@@ -74,7 +82,8 @@
     '#cookies-storage',
     '#global-rights',
     '#about-project',
-    '#open-source'
+    '#open-source',
+    '#accessibility'
   ]);
 
   let unsubSse: (() => void) | null = null;
@@ -93,7 +102,24 @@
     return parseLinks(rawInput);
   });
 
+  $effect(() => {
+    if (mode !== 'advanced') {
+      maxSizeBadInput = false;
+    }
+    void mode;
+    if (formError) formError = null;
+  });
+
+  $effect(() => {
+    document.title = showLegal
+      ? 'Privacy & Legal — TYDL'
+      : 'TYDL — TikTok & YouTube Downloader';
+  });
+
   let maxSizeValidation = $derived.by(() => {
+    if (maxSizeBadInput) {
+      return { ok: false, value: null as number | null, error: 'Enter a valid number (for example 5 or 9.5).' };
+    }
     const mb = parseMaxSizeInput(maxSizeRaw);
     if (mb === null) return { ok: true, value: null as number | null, error: null as string | null };
     const check = validateMaxSize(mb);
@@ -163,10 +189,15 @@
     });
 
     wasmReady = await initWasm();
+    if (disposed) return;
 
     fetchHealth()
-      .then((h) => (health = h))
-      .catch(() => (health = null));
+      .then((h) => {
+        if (!disposed) health = h;
+      })
+      .catch(() => {
+        if (!disposed) health = null;
+      });
 
     tickTimer = window.setInterval(() => {
       nowMs = Date.now();
@@ -176,7 +207,7 @@
     if (stored) {
       try {
         const job = await fetchJob(stored.id, stored.token);
-        attachJob(job, stored.token, false);
+        if (!disposed) attachJob(job, stored.token, false);
       } catch {
         clearActiveJob();
       }
@@ -184,6 +215,7 @@
   });
 
   onDestroy(() => {
+    disposed = true;
     detachStreams();
     unsubSystemTheme?.();
     window.removeEventListener('hashchange', syncLegalFromHash);
@@ -191,21 +223,37 @@
     if (tickTimer !== undefined) window.clearInterval(tickTimer);
   });
 
-  function openLegalView(event: MouseEvent) {
+  let submitDisabledReason = $derived.by(() => {
+    if (submitting) return 'Starting download job.';
+    if (isJobRunning) return 'A download job is currently running. Wait for it to finish or cancel it.';
+    if (!rawInput.trim()) return 'Paste at least one TikTok or YouTube URL to enable Download Now.';
+    if (parsed.valid.length === 0) return 'Fix the invalid URLs before downloading.';
+    if (mode === 'advanced' && !audioOnly && !maxSizeValidation.ok) return maxSizeValidation.error ?? 'Fix the maximum size setting.';
+    return '';
+  });
+
+  async function openLegalView(event: MouseEvent) {
     event.preventDefault();
     showLegal = true;
     if (window.location.hash !== '#privacy-legal') {
       window.history.pushState(null, '', '#privacy-legal');
     }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
   }
 
-  function closeLegalView() {
+  async function closeLegalView(returnTo: 'footer' | 'top' = 'top') {
     showLegal = false;
     if (LEGAL_HASHES.has(window.location.hash)) {
       window.history.pushState(null, '', window.location.pathname + window.location.search);
     }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    await tick();
+    if (returnTo === 'footer' && legalFooterLinkEl) {
+      legalFooterLinkEl.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'nearest' });
+      legalFooterLinkEl.focus({ preventScroll: true });
+    } else {
+      window.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
+      document.getElementById('main-content')?.focus({ preventScroll: true });
+    }
   }
 
   function handleSelectAppearance(next: AppearanceMode) {
@@ -256,7 +304,7 @@
               : buildDownloadUrl(updated.id, token);
           triggerBrowserDownload(updated.id, url, updated.output_filename);
           if (prevStage !== updated.stage) {
-            progressContainer?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            progressContainer?.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'nearest' });
           }
         }
       },
@@ -309,13 +357,20 @@
 
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
+    if (submitting) return;
     formError = null;
     if (!canSubmit) {
-      if (!rawInput.trim()) formError = 'Paste at least one TikTok or YouTube URL first.';
-      else if (parsed.valid.length === 0)
+      if (isJobRunning) {
+        formError = 'A job is already in progress below. Cancel it before starting a new one.';
+      } else if (!rawInput.trim()) {
+        formError = 'Paste at least one TikTok or YouTube URL first.';
+      } else if (parsed.valid.length === 0) {
         formError = 'Fix the invalid URLs highlighted above before downloading.';
-      else if (mode === 'advanced' && !audioOnly && !maxSizeValidation.ok)
+      } else if (mode === 'advanced' && !audioOnly && !maxSizeValidation.ok) {
         formError = maxSizeValidation.error;
+      }
+      await tick();
+      formErrorEl?.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'nearest' });
       return;
     }
 
@@ -345,7 +400,8 @@
       autoTriggeredFor = null;
       attachJob(result.job, result.download_token, true);
       await tick();
-      progressContainer?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      progressContainer?.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' });
+      progressViewRef?.focusHeading();
     } catch (err) {
       formError = err instanceof Error ? err.message : 'Unable to start download job.';
     } finally {
@@ -354,15 +410,20 @@
   }
 
   async function handleCancel() {
-    if (!activeJob || !activeToken) return;
+    if (!activeJob || !activeToken || cancelling) return;
+    cancelling = true;
     try {
       await cancelJob(activeJob.id, activeToken);
+      await tick();
+      progressViewRef?.focusAfterCancel();
     } catch {
       formError = 'Could not send cancellation request.';
+    } finally {
+      cancelling = false;
     }
   }
 
-  function handleReset() {
+  async function handleReset() {
     detachStreams();
     clearActiveJob();
     activeJob = null;
@@ -371,6 +432,9 @@
     formError = null;
     fallbackError = null;
     fallbackPending = false;
+    cancelling = false;
+    await tick();
+    linkAreaRef?.focusInput();
   }
 
   function handleManualDownload() {
@@ -379,36 +443,46 @@
 </script>
 
 <div class="page-shell">
+  <a href="#main-content" class="skip-link sr-only">Skip to main content</a>
   <header class="topbar">
-    <a href="/" class="brand" aria-label="TYDL Home" onclick={(e) => { if (showLegal) { e.preventDefault(); closeLegalView(); } }}>
-      <span class="brand-mark">{@html iconBrandMark}</span>
+    <a href="/" class="brand" aria-label="TYDL Home" onclick={(e) => { if (showLegal) { e.preventDefault(); void closeLegalView('top'); } }}>
+      <span class="brand-mark" aria-hidden="true">{@html iconBrandMark}</span>
       <span class="brand-word">TYDL</span>
     </a>
 
-    <div class="readiness" aria-label="Server status and appearance">
-      {#if health}
-        <span
-          class="status-pill mono"
-          class:pill-ok={health.encoder.nvenc_available}
-          class:pill-warn={!health.encoder.nvenc_available}
-          title={health.encoder.nvenc_available
-            ? 'NVIDIA NVENC hardware encoding ready'
-            : 'Using CPU libx264 fallback'}
-        >
-          <span class="dot"></span>
-          {health.encoder.nvenc_available ? 'NVENC' : 'CPU'}
-        </span>
-        <span
-          class="status-pill mono"
-          class:pill-ok={health.downloader.ytdlp_available}
-          title={health.downloader.ytdlp_available ? 'MP4 pipeline ready' : 'Downloader unavailable'}
-        >
-          <span class="dot"></span>
-          MP4
-        </span>
-      {:else}
-        <span class="status-pill mono pill-muted">Checking…</span>
-      {/if}
+    <div class="readiness">
+      <div class="status-pills" role="status" aria-label="Server readiness">
+        {#if health}
+          <span
+            class="status-pill mono"
+            class:pill-ok={health.encoder.nvenc_available}
+            class:pill-warn={!health.encoder.nvenc_available}
+            title={health.encoder.nvenc_available
+              ? 'NVIDIA NVENC hardware encoding ready'
+              : 'Using CPU libx264 fallback'}
+          >
+            <span class="dot" aria-hidden="true"></span>
+            <span class="sr-only">Encoder: </span>{health.encoder.nvenc_available ? 'NVENC' : 'CPU'}
+            <span class="sr-only">
+              {health.encoder.nvenc_available ? ' hardware encoding ready' : ' software fallback ready'}
+            </span>
+          </span>
+          <span
+            class="status-pill mono"
+            class:pill-ok={health.downloader.ytdlp_available}
+            class:pill-err={!health.downloader.ytdlp_available}
+            title={health.downloader.ytdlp_available ? 'MP4 pipeline ready' : 'Downloader unavailable'}
+          >
+            <span class="dot" aria-hidden="true"></span>
+            <span class="sr-only">Pipeline: </span>MP4
+            <span class="sr-only">
+              {health.downloader.ytdlp_available ? ' ready' : ' unavailable'}
+            </span>
+          </span>
+        {:else}
+          <span class="status-pill mono pill-muted">Checking…</span>
+        {/if}
+      </div>
       <ThemeSelector
         mode={appearanceMode}
         theme={colorTheme}
@@ -418,17 +492,24 @@
     </div>
   </header>
 
-  <main class="workspace" class:is-basic={mode === 'basic' && !showLegal}>
+  <main id="main-content" tabindex="-1" class="workspace" class:is-basic={mode === 'basic' && !showLegal}>
     {#if showLegal}
       <PrivacyLegalView
         retentionMinutes={health?.limits.retention_minutes ?? 60}
-        onBack={closeLegalView}
+        onBack={() => void closeLegalView('footer')}
       />
     {:else}
     <ModeTabs bind:mode disabled={submitting} />
 
+    {#if mode !== 'basic'}
+      <div id="tydl-panel-basic" role="tabpanel" aria-labelledby="tydl-tab-basic" hidden></div>
+    {/if}
+    {#if mode !== 'advanced'}
+      <div id="tydl-panel-advanced" role="tabpanel" aria-labelledby="tydl-tab-advanced" hidden></div>
+    {/if}
+
     <div
-      id="tydl-mode-panel"
+      id={`tydl-panel-${mode}`}
       role="tabpanel"
       aria-labelledby={`tydl-tab-${mode}`}
       class="panel-wrap"
@@ -460,11 +541,15 @@
         novalidate
       >
         <LinkArea
+          bind:this={linkAreaRef}
           bind:value={rawInput}
           {parsed}
           disabled={submitting}
           minimal={mode === 'basic'}
           onPasteError={(msg) => (formError = msg)}
+          onUserInput={() => {
+            if (formError) formError = null;
+          }}
         />
 
         {#if mode === 'advanced'}
@@ -480,14 +565,24 @@
             onAudioOnlyChange={() => {
               if (formError) formError = null;
             }}
+            onMaxSizeBadInput={(bad) => {
+              maxSizeBadInput = bad;
+            }}
+            onMaxSizeEdit={() => {
+              if (formError) formError = null;
+            }}
           />
         {/if}
 
         {#if formError}
-          <div class="form-error" role="alert">
-            <span class="err-icon">{@html iconAlert}</span>
+          <div bind:this={formErrorEl} class="form-error" role="alert">
+            <span class="err-icon" aria-hidden="true">{@html iconAlert}</span>
             <span>{formError}</span>
           </div>
+        {/if}
+
+        {#if submitDisabledReason}
+          <span id="tydl-submit-reason" class="sr-only">{submitDisabledReason}</span>
         {/if}
 
         {#if mode === 'basic'}
@@ -505,7 +600,8 @@
             <button
               type="submit"
               class="btn-primary basic-submit-btn"
-              disabled={!canSubmit}
+              aria-disabled={!canSubmit || undefined}
+              aria-describedby={!canSubmit ? 'tydl-submit-reason' : undefined}
               aria-busy={submitting || isJobRunning}
             >
               {@html submitting || isJobRunning ? iconSpinner : iconDownload}
@@ -530,7 +626,8 @@
             <button
               type="submit"
               class="btn-primary submit-btn"
-              disabled={!canSubmit}
+              aria-disabled={!canSubmit || undefined}
+              aria-describedby={!canSubmit ? 'tydl-submit-reason' : undefined}
               aria-busy={submitting || isJobRunning}
             >
               {@html submitting || isJobRunning ? iconSpinner : iconDownload}
@@ -544,12 +641,14 @@
     {#if activeJob && activeToken}
       <div bind:this={progressContainer} class="progress-anchor">
         <ProgressView
+          bind:this={progressViewRef}
           job={activeJob}
           {downloadUrl}
           {sseConnected}
           {remainingText}
           autoTriggered={autoTriggeredFor === activeJob.id}
           retentionMinutes={health?.limits.retention_minutes ?? 60}
+          {cancelling}
           onCancel={handleCancel}
           onReset={handleReset}
           onManualDownload={handleManualDownload}
@@ -601,8 +700,10 @@
       Made possible by amazing open-source projects and the communities behind them. <span role="img" aria-label="heart">❤️</span>
       <span class="credit-sep" aria-hidden="true">·</span>
       <a
+        bind:this={legalFooterLinkEl}
         href="#privacy-legal"
         class="legal-link"
+        aria-current={showLegal ? 'page' : undefined}
         onclick={openLegalView}
       >Privacy &amp; Legal</a>
     </p>
@@ -623,7 +724,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 1rem;
+    gap: 0.75rem 1rem;
+    flex-wrap: wrap;
     padding-bottom: 1.5rem;
   }
 
@@ -639,7 +741,7 @@
     display: inline-flex;
     color: var(--color-primary);
     border-radius: 6px;
-    box-shadow: inset 0 0 0 1px var(--color-primary-border);
+    border: 1px solid var(--color-primary-border);
   }
 
   .brand-word {
@@ -653,6 +755,14 @@
     display: flex;
     align-items: center;
     gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+
+  .status-pills {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
   }
 
   .status-pill {
@@ -693,6 +803,16 @@
 
   .pill-warn .dot {
     background: var(--color-warn);
+  }
+
+  .pill-err {
+    border-color: var(--color-error-border);
+    background: var(--color-error-soft);
+    color: var(--color-error);
+  }
+
+  .pill-err .dot {
+    background: var(--color-error);
   }
 
   .pill-muted {
@@ -837,14 +957,15 @@
   .credits {
     display: inline-flex;
     align-items: center;
-    gap: 0.35rem;
+    gap: 0.4rem 0.35rem;
     flex-wrap: wrap;
   }
 
   .credits a {
+    padding: 0.25rem 0.1rem;
     color: var(--color-text-secondary);
     text-decoration: underline;
-    text-decoration-color: var(--color-border-strong);
+    text-decoration-color: currentColor;
     text-underline-offset: 3px;
     border-radius: 3px;
     transition: color 150ms var(--ease-out-expo), text-decoration-color 150ms var(--ease-out-expo);
@@ -876,9 +997,10 @@
   }
 
   .legal-link {
+    padding: 0.25rem 0.1rem;
     color: var(--color-text-secondary);
     text-decoration: underline;
-    text-decoration-color: var(--color-border-strong);
+    text-decoration-color: currentColor;
     text-underline-offset: 3px;
     border-radius: 3px;
     transition: color 150ms var(--ease-out-expo), text-decoration-color 150ms var(--ease-out-expo);
@@ -895,12 +1017,23 @@
     color: var(--color-accent-text);
   }
 
+  @media (pointer: coarse) {
+    .credits a,
+    .legal-link {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 0.25rem;
+    }
+  }
+
   @media (max-width: 640px) {
     .workspace.is-basic {
       padding-top: 0.5rem;
     }
     .basic-submit-btn {
       width: 100%;
+      min-width: 0;
     }
     .submit-row {
       flex-direction: column-reverse;
@@ -911,6 +1044,7 @@
     }
     .submit-btn {
       width: 100%;
+      min-width: 0;
     }
   }
 </style>

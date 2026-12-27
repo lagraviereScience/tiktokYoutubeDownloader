@@ -22,6 +22,7 @@
 
   const descId = $derived(`${id}-desc`);
   const selectId = $derived(`${id}-format`);
+  const selectHintId = $derived(`${id}-format-hint`);
   const formatDisabled = $derived(disabled || !checked);
 
   const formats: { value: AudioFormat; label: string }[] = [
@@ -34,45 +35,51 @@
 </script>
 
 <div class="audio-row" class:is-compact={compact} class:is-disabled={disabled}>
-  <label for={id} class="audio-toggle-label" class:is-active={checked}>
-    <span class="audio-icon" aria-hidden="true">{@html iconAudio}</span>
-    <span class="audio-copy">
-      <span class="audio-title">Audio only</span>
-      {#if !compact}
-        <span id={descId} class="audio-desc">
-          Extract audio without video. Preserves original stream when compatible.
-        </span>
-      {:else}
-        <span id={descId} class="sr-only">
-          Extract audio without video.
-        </span>
-      {/if}
-    </span>
-    <span class="switch-shell">
-      <input
-        {id}
-        type="checkbox"
-        role="switch"
-        aria-checked={checked}
-        aria-describedby={descId}
-        bind:checked
-        onchange={() => onChange?.(checked)}
-        {disabled}
-        class="switch-input"
-      />
-      <span class="switch-track" aria-hidden="true">
-        <span class="switch-thumb"></span>
+  <div class="audio-toggle-card" class:is-active={checked}>
+    <label for={id} class="audio-toggle-label">
+      <span class="audio-icon" aria-hidden="true">{@html iconAudio}</span>
+      <span class="audio-copy">
+        <span class="audio-title">Audio only</span>
       </span>
-    </span>
-  </label>
+      <span class="switch-shell">
+        <input
+          {id}
+          type="checkbox"
+          role="switch"
+          aria-checked={checked}
+          aria-describedby={descId}
+          bind:checked
+          onchange={(e) => onChange?.(e.currentTarget.checked)}
+          {disabled}
+          class="switch-input"
+        />
+        <span class="switch-track" aria-hidden="true">
+          <span class="switch-thumb"></span>
+        </span>
+      </span>
+    </label>
+    {#if !compact}
+      <p id={descId} class="audio-desc">
+        Extract audio without video. Preserves original stream when compatible.
+      </p>
+    {:else}
+      <span id={descId} class="sr-only">
+        Extract audio without video.
+      </span>
+    {/if}
+  </div>
 
   <div class="format-select-wrap">
     <label for={selectId} class="sr-only">Audio output format</label>
+    <span id={selectHintId} class="sr-only">
+      Enable Audio only to choose an audio output format.
+    </span>
     <select
       id={selectId}
       class="format-select"
       bind:value={audioFormat}
       disabled={formatDisabled}
+      aria-describedby={!checked ? selectHintId : undefined}
     >
       {#each formats as f (f.value)}
         <option value={f.value}>{f.label}</option>
@@ -95,41 +102,53 @@
     align-items: center;
   }
 
-  .audio-toggle-label {
+  .audio-toggle-card {
     display: flex;
-    align-items: center;
-    gap: 0.7rem;
+    flex-direction: column;
+    gap: 0.15rem;
     flex: 1;
     min-width: 0;
-    padding: 0.7rem 0.9rem;
-    border: 1px solid var(--color-border);
+    padding: 0.65rem 0.9rem;
+    border: 1px solid var(--color-control-border);
     border-radius: var(--radius-control);
     background: var(--color-surface-secondary);
-    cursor: pointer;
-    user-select: none;
     transition: border-color 160ms var(--ease-out-expo),
       background-color 160ms var(--ease-out-expo),
       color 160ms var(--ease-out-expo);
   }
 
-  .audio-row.is-compact .audio-toggle-label {
+  .audio-row.is-compact .audio-toggle-card {
     flex: 0 0 auto;
-    padding: 0.45rem 0.85rem;
-    gap: 0.6rem;
+    padding: 0.5rem 0.85rem;
+    min-height: 44px;
+    justify-content: center;
   }
 
-  .audio-toggle-label:hover:not(:has(.switch-input:disabled)) {
-    border-color: var(--color-border-strong);
+  .audio-toggle-card:hover:not(:has(.switch-input:disabled)) {
+    border-color: var(--color-focus);
   }
 
-  .audio-toggle-label.is-active {
+  .audio-toggle-card.is-active {
     background: var(--color-accent-soft);
-    border-color: var(--color-accent-border);
+    border-color: var(--color-accent-strong);
+  }
+
+  .audio-row.is-disabled .audio-toggle-card {
+    background: var(--color-disabled-bg);
+    border-color: var(--color-disabled-border);
+    cursor: not-allowed;
+  }
+
+  .audio-toggle-label {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    min-width: 0;
+    cursor: pointer;
+    user-select: none;
   }
 
   .audio-row.is-disabled .audio-toggle-label {
-    background: var(--color-disabled-bg);
-    border-color: var(--color-disabled-border);
     cursor: not-allowed;
   }
 
@@ -141,7 +160,7 @@
     flex-shrink: 0;
   }
 
-  .audio-toggle-label.is-active .audio-icon {
+  .audio-toggle-card.is-active .audio-icon {
     color: var(--color-accent-text);
   }
 
@@ -158,14 +177,15 @@
     font-weight: 600;
     line-height: 1.25;
     color: var(--color-text);
-    white-space: nowrap;
   }
 
-  .audio-toggle-label.is-active .audio-title {
+  .audio-toggle-card.is-active .audio-title {
     color: var(--color-accent-text);
   }
 
   .audio-desc {
+    margin: 0;
+    padding-left: 1.6rem;
     font-size: 0.76rem;
     line-height: 1.35;
     color: var(--color-text-secondary);
@@ -255,11 +275,11 @@
     font-weight: 500;
     color: var(--color-text);
     background: var(--color-surface);
-    border: 1px solid var(--color-border-strong);
+    border: 1px solid var(--color-control-border);
     border-radius: var(--radius-control);
     padding: 0.45rem 0.75rem;
     min-width: 122px;
-    min-height: 40px;
+    min-height: 44px;
     cursor: pointer;
     transition: border-color 160ms var(--ease-out-expo),
       background-color 160ms var(--ease-out-expo),
@@ -280,6 +300,48 @@
     border-color: var(--color-disabled-border);
     color: var(--color-disabled-text);
     cursor: not-allowed;
+  }
+
+  @media (forced-colors: active) {
+    .switch-track {
+      border: 2px solid ButtonText;
+    }
+    .switch-thumb {
+      forced-color-adjust: none;
+      background: ButtonText;
+    }
+    .switch-input:checked + .switch-track {
+      forced-color-adjust: none;
+      background: Highlight;
+      border-color: Highlight;
+    }
+    .switch-input:checked + .switch-track .switch-thumb {
+      background: HighlightText;
+    }
+    .switch-input:disabled + .switch-track {
+      forced-color-adjust: none;
+      background: Canvas;
+      border-color: GrayText;
+    }
+    .switch-input:disabled + .switch-track .switch-thumb {
+      background: GrayText;
+    }
+    .switch-input:focus-visible + .switch-track {
+      outline: 2px solid Highlight;
+    }
+    .audio-toggle-card.is-active {
+      border: 2px solid Highlight;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .switch-track,
+    .switch-thumb,
+    .audio-toggle-card,
+    .format-select {
+      transition-property: color, background-color, border-color;
+      transition-duration: 90ms;
+    }
   }
 
   @media (max-width: 560px) {

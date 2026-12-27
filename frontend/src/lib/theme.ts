@@ -13,7 +13,9 @@ export interface ColorThemeOption {
   id: ColorThemeId;
   label: string;
   lightSwatch: string;
+  lightContrast: string;
   darkSwatch: string;
+  darkContrast: string;
   /** Preview edge color for clear swatch visibility against matching surfaces. */
   ringHint: string;
 }
@@ -22,13 +24,13 @@ export const MODE_STORAGE_KEY = 'tydl_appearance_mode';
 export const THEME_STORAGE_KEY = 'tydl_color_theme';
 
 export const COLOR_THEMES: ColorThemeOption[] = [
-  { id: 'default', label: 'Default', lightSwatch: '#1d4ed8', darkSwatch: '#60a5fa', ringHint: '#1d4ed8' },
-  { id: 'pink', label: 'Pink', lightSwatch: '#be185d', darkSwatch: '#f472b6', ringHint: '#be185d' },
-  { id: 'yellow', label: 'Yellow', lightSwatch: '#eab308', darkSwatch: '#facc15', ringHint: '#a16207' },
-  { id: 'green', label: 'Green', lightSwatch: '#166534', darkSwatch: '#4caf7d', ringHint: '#166534' },
-  { id: 'flash-green', label: 'Flash Green', lightSwatch: '#22ff66', darkSwatch: '#39ff14', ringHint: '#0b6b28' },
-  { id: 'blue', label: 'Blue', lightSwatch: '#0369a1', darkSwatch: '#38bdf8', ringHint: '#0369a1' },
-  { id: 'violet', label: 'Violet', lightSwatch: '#6d28d9', darkSwatch: '#a78bfa', ringHint: '#6d28d9' }
+  { id: 'default', label: 'Default', lightSwatch: '#1d4ed8', lightContrast: '#ffffff', darkSwatch: '#60a5fa', darkContrast: '#081629', ringHint: '#1d4ed8' },
+  { id: 'pink', label: 'Pink', lightSwatch: '#be185d', lightContrast: '#ffffff', darkSwatch: '#f472b6', darkContrast: '#1f0813', ringHint: '#be185d' },
+  { id: 'yellow', label: 'Yellow', lightSwatch: '#eab308', lightContrast: '#1a1300', darkSwatch: '#facc15', darkContrast: '#181202', ringHint: '#a16207' },
+  { id: 'green', label: 'Green', lightSwatch: '#166534', lightContrast: '#ffffff', darkSwatch: '#4caf7d', darkContrast: '#061b10', ringHint: '#166534' },
+  { id: 'flash-green', label: 'Flash Green', lightSwatch: '#22ff66', lightContrast: '#05200e', darkSwatch: '#39ff14', darkContrast: '#041803', ringHint: '#0b6b28' },
+  { id: 'blue', label: 'Blue', lightSwatch: '#0369a1', lightContrast: '#ffffff', darkSwatch: '#38bdf8', darkContrast: '#061826', ringHint: '#0369a1' },
+  { id: 'violet', label: 'Violet', lightSwatch: '#6d28d9', lightContrast: '#ffffff', darkSwatch: '#a78bfa', darkContrast: '#140d26', ringHint: '#6d28d9' }
 ];
 
 const VALID_MODE_SET = new Set<string>(['light', 'dark']);
@@ -110,4 +112,12 @@ export function subscribeSystemAppearance(onChange: (mode: AppearanceMode) => vo
 
 export function findThemeOption(id: ColorThemeId): ColorThemeOption {
   return COLOR_THEMES.find((t) => t.id === id) ?? COLOR_THEMES[0];
+}
+
+export function preferredScrollBehavior(): ScrollBehavior {
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+  } catch {
+    return 'auto';
+  }
 }

@@ -21,9 +21,15 @@
   }
 
   function handleKeydown(event: KeyboardEvent, index: number) {
-    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    if (disabled) return;
+    if (event.key === 'ArrowRight') {
       event.preventDefault();
       const nextIndex = (index + 1) % tabs.length;
+      mode = tabs[nextIndex].id;
+      tabButtons[nextIndex]?.focus();
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      const nextIndex = (index - 1 + tabs.length) % tabs.length;
       mode = tabs[nextIndex].id;
       tabButtons[nextIndex]?.focus();
     } else if (event.key === 'Home') {
@@ -48,7 +54,7 @@
         id={`tydl-tab-${tab.id}`}
         role="tab"
         aria-selected={active}
-        aria-controls="tydl-mode-panel"
+        aria-controls={`tydl-panel-${tab.id}`}
         tabindex={active ? 0 : -1}
         class="mode-tab"
         class:is-active={active}
@@ -72,7 +78,7 @@
     display: inline-grid;
     grid-template-columns: repeat(2, minmax(112px, 1fr));
     padding: 3px;
-    border: 1px solid var(--color-border-strong);
+    border: 1px solid var(--color-control-border);
     border-radius: var(--radius-control);
     background: var(--color-surface-subtle);
     gap: 3px;
@@ -82,7 +88,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-height: 38px;
+    min-height: 40px;
     padding: 0 1.25rem;
     border: 1px solid transparent;
     border-radius: 6px;
@@ -106,8 +112,20 @@
   .mode-tab.is-active {
     background: var(--color-surface);
     color: var(--color-accent-text);
-    border-color: var(--color-accent-border);
-    box-shadow: var(--shadow-control);
+    border-color: var(--color-accent-strong);
+    box-shadow: var(--shadow-control), inset 0 -2px 0 var(--color-accent-strong);
+  }
+
+  @media (pointer: coarse) {
+    .mode-tab {
+      min-height: 44px;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .mode-tab.is-active {
+      border: 2px solid Highlight;
+    }
   }
 
   @media (max-width: 480px) {

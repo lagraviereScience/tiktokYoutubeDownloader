@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import type { ParsedInput } from './types';
   import { iconClear, iconClipboard, iconAlert } from './icons';
 
@@ -8,6 +9,7 @@
     disabled?: boolean;
     minimal?: boolean;
     onPasteError?: (msg: string) => void;
+    onUserInput?: () => void;
   }
 
   let {
@@ -15,11 +17,28 @@
     parsed,
     disabled = false,
     minimal = false,
-    onPasteError
+    onPasteError,
+    onUserInput
   }: Props = $props();
+
+  let textareaEl = $state<HTMLTextAreaElement | null>(null);
+  let liveSummary = $state('');
+  let summaryTimer: number | undefined;
+  let destroyed = false;
+
+  onDestroy(() => {
+    destroyed = true;
+    if (summaryTimer !== undefined) window.clearTimeout(summaryTimer);
+  });
+
+  export function focusInput() {
+    textareaEl?.focus();
+  }
 
   let hasInput = $derived(value.trim().length > 0);
   let totalValid = $derived(parsed.valid.length);
+  let hasInvalid = $derived(hasInput && parsed.invalid.length > 0);
+  let isAllInvalid = $derived(hasInvalid && totalValid === 0);
 
   // Embedded playlist references (watch?v=...&list=...) download the full playlist by default.
   // Deduplicate playlist IDs so multiple links into the same playlist count as one playlist.
@@ -47,18 +66,60 @@
     parsed.youtube_playlist_count + distinctEmbeddedNewPlaylists
   );
 
+  function buildSummaryAnnouncement(): string {
+    if (!hasInput) return '';
+    const parts: string[] = [];
+    if (displayVideoCount > 0) parts.push(`${displayVideoCount} YouTube video${displayVideoCount > 1 ? 's' : ''}`);
+    if (displayPlaylistCount > 0) parts.push(`${displayPlaylistCount} playlist${displayPlaylistCount > 1 ? 's' : ''} as ZIP`);
+    if (parsed.tiktok_count > 0) parts.push(`${parsed.tiktok_count} TikTok video${parsed.tiktok_count > 1 ? 's' : ''}`);
+    if (parsed.duplicate_count > 0) parts.push(`${parsed.duplicate_count} duplicate${parsed.duplicate_count > 1 ? 's' : ''} skipped`);
+    if (parsed.invalid.length > 0) {
+      parts.push(`${parsed.invalid.length} invalid: ${parsed.invalid[0].reason}`);
+    }
+    return parts.join(', ');
+  }
+
+  function scheduleSummary(immediate = false) {
+    if (summaryTimer !== undefined) window.clearTimeout(summaryTimer);
+    if (immediate) {
+      liveSummary = buildSummaryAnnouncement();
+      return;
+    }
+    summaryTimer = window.setTimeout(() => {
+      liveSummary = buildSummaryAnnouncement();
+    }, 500);
+  }
+
   async function handlePaste() {
     try {
       const text = await navigator.clipboard.readText();
-      if (!text.trim()) return;
+      if (destroyed || !text.trim()) return;
       value = value.trim().length > 0 ? `${value.trim()}\n${text.trim()}` : text.trim();
+      onUserInput?.();
+      queueMicrotask(() => {
+        if (!destroyed) scheduleSummary(true);
+      });
     } catch {
-      onPasteError?.('Clipboard permission was denied. Paste directly with Ctrl+V or Cmd+V.');
+      if (!destroyed) {
+        onPasteError?.('Clipboard permission was denied. Paste directly with Ctrl+V or Cmd+V.');
+      }
     }
   }
 
   function handleClear() {
+    if (summaryTimer !== undefined) {
+      window.clearTimeout(summaryTimer);
+      summaryTimer = undefined;
+    }
     value = '';
+    onUserInput?.();
+    liveSummary = 'Links cleared.';
+    textareaEl?.focus();
+  }
+
+  function handleInput() {
+    onUserInput?.();
+    scheduleSummary(false);
   }
 </script>
 
@@ -71,29 +132,32 @@
     </div>
   {/if}
 
-  <div class="textarea-shell" class:has-error={hasInput && parsed.invalid.length > 0 && totalValid === 0}>
+  <div class="textarea-shell" class:has-error={isAllInvalid}>
     <textarea
+      bind:this={textareaEl}
       id="tydl-link-input"
       bind:value
       {disabled}
+      oninput={handleInput}
       rows={minimal ? 6 : 5}
       spellcheck="false"
       autocomplete="off"
+      aria-required="true"
+      aria-invalid={hasInvalid ? true : undefined}
+      aria-describedby={hasInvalid ? 'link-hint link-invalid-list' : 'link-hint'}
       placeholder={minimal
         ? 'Paste your TikTok, YouTube video, or playlist links…'
         : 'https://youtube.com/watch?v=...\nhttps://youtube.com/playlist?list=...\nhttps://tiktok.com/@user/video/...'}
-      aria-describedby="link-parse-summary"
     ></textarea>
 
     <div class="textarea-footer">
-      <div id="link-parse-summary" class="parse-chips" aria-live="polite">
-        {#if !hasInput}
-          <span class="chip-muted">
-            {minimal
-              ? 'Commas or new lines · playlists in full'
-              : 'Separate multiple links with commas or new lines · playlists download in full'}
-          </span>
-        {:else}
+      <div id="link-parse-summary" class="parse-chips">
+        <span id="link-hint" class="chip-muted" class:sr-only={hasInput}>
+          {minimal
+            ? 'Commas or new lines · playlists in full'
+            : 'Separate multiple links with commas or new lines · playlists download in full'}
+        </span>
+        {#if hasInput}
           {#if displayVideoCount > 0}
             <span class="chip chip-ok mono">{displayVideoCount} YouTube</span>
           {/if}
@@ -116,13 +180,29 @@
         {/if}
       </div>
 
+      <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {liveSummary}
+      </span>
+
       <div class="quick-actions">
-        <button type="button" class="btn-ghost" onclick={handlePaste} {disabled}>
+        <button
+          type="button"
+          class="btn-ghost"
+          aria-label="Paste links from clipboard"
+          onclick={handlePaste}
+          {disabled}
+        >
           {@html iconClipboard}
           <span>Paste</span>
         </button>
         {#if hasInput}
-          <button type="button" class="btn-ghost" onclick={handleClear} {disabled}>
+          <button
+            type="button"
+            class="btn-ghost"
+            aria-label="Clear all links"
+            onclick={handleClear}
+            {disabled}
+          >
             {@html iconClear}
             <span>Clear</span>
           </button>
@@ -131,11 +211,11 @@
     </div>
   </div>
 
-  {#if hasInput && parsed.invalid.length > 0}
-    <ul class="invalid-list" aria-label="Invalid links">
+  {#if hasInvalid}
+    <ul id="link-invalid-list" class="invalid-list" aria-label="Invalid links">
       {#each parsed.invalid.slice(0, 4) as item}
         <li>
-          <span class="invalid-icon">{@html iconAlert}</span>
+          <span class="invalid-icon" aria-hidden="true">{@html iconAlert}</span>
           <span class="invalid-raw mono">{item.raw}</span>
           <span class="invalid-reason">{item.reason}</span>
         </li>
@@ -169,16 +249,23 @@
   }
 
   .textarea-shell {
-    border: 1px solid var(--color-border-strong);
+    border: 1px solid var(--color-control-border);
     border-radius: var(--radius-control);
     background: var(--color-surface);
     overflow: hidden;
-    transition: border-color 160ms var(--ease-out-expo), box-shadow 160ms var(--ease-out-expo);
+    transition: border-color 160ms var(--ease-out-expo);
   }
 
-  .textarea-shell:focus-within {
+  .textarea-shell:has(textarea:focus-visible) {
     border-color: var(--color-focus);
-    box-shadow: 0 0 0 3px var(--color-focus-ring);
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  @media (forced-colors: active) {
+    .textarea-shell:has(textarea:focus-visible) {
+      outline: 2px solid Highlight;
+    }
   }
 
   .textarea-shell.has-error {

@@ -10,7 +10,7 @@ html {
   background: var(--color-background);
   color: var(--color-text);
   font-family: var(--font-sans);
-  font-size: 16px;
+  font-size: 100%;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   scrollbar-color: var(--color-border-strong) var(--color-background);
@@ -36,6 +36,7 @@ body {
 
 button,
 input,
+select,
 textarea {
   font: inherit;
   color: inherit;
@@ -70,6 +71,31 @@ button:disabled {
   border: 0;
 }
 
+.skip-link:focus-visible {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 60;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0.65rem 1rem;
+  overflow: visible;
+  clip: auto;
+  white-space: nowrap;
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+  border: 2px solid var(--color-focus);
+  box-shadow: var(--shadow-popover);
+  font-family: var(--font-display);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  text-decoration: none;
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
 /* Shared button primitives */
 .btn-primary {
   display: inline-flex;
@@ -101,19 +127,30 @@ button:disabled {
   transform: translateY(1px);
 }
 
-.btn-primary:disabled {
+.btn-primary:disabled,
+.btn-primary[aria-disabled='true'] {
   background: var(--color-disabled-bg);
   border-color: var(--color-disabled-border);
   color: var(--color-disabled-text);
+  cursor: not-allowed;
+}
+
+.btn-primary[aria-disabled='true']:hover {
+  background: var(--color-disabled-bg);
+  border-color: var(--color-disabled-border);
+}
+
+.btn-primary[aria-disabled='true']:active {
+  transform: none;
 }
 
 .btn-ghost {
   display: inline-flex;
   align-items: center;
   gap: 0.375rem;
-  min-height: 30px;
-  padding: 0 0.625rem;
-  border: 1px solid var(--color-border);
+  min-height: 36px;
+  padding: 0 0.7rem;
+  border: 1px solid var(--color-control-border);
   border-radius: var(--radius-chip);
   background: var(--color-surface);
   color: var(--color-text-secondary);
@@ -125,7 +162,7 @@ button:disabled {
 }
 
 .btn-ghost:hover:not(:disabled) {
-  border-color: var(--color-border-strong);
+  border-color: var(--color-focus);
   color: var(--color-text);
   background: var(--color-surface-secondary);
 }
@@ -134,8 +171,8 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 0.375rem;
-  min-height: 34px;
-  padding: 0 0.75rem;
+  min-height: 38px;
+  padding: 0 0.85rem;
   border: 1px solid var(--color-error-border);
   border-radius: var(--radius-chip);
   background: var(--color-surface);
@@ -143,6 +180,14 @@ button:disabled {
   font-size: 0.8125rem;
   font-weight: 500;
   transition: background-color 150ms var(--ease-out-expo), border-color 150ms var(--ease-out-expo);
+}
+
+@media (pointer: coarse) {
+  .btn-ghost,
+  .btn-danger-outline {
+    min-height: 44px;
+    padding: 0 0.85rem;
+  }
 }
 
 .btn-danger-outline:hover:not(:disabled) {
@@ -213,16 +258,72 @@ button:disabled {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tydl-spin {
-    animation: none;
+  html {
+    scroll-behavior: auto;
   }
+  .tydl-spin,
   .progress-fill.is-indeterminate {
     animation: none;
   }
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
+  .job-sheet,
+  .theme-popover {
+    animation: none !important;
+  }
+  .btn-primary,
+  .btn-ghost,
+  .btn-danger-outline,
+  .progress-fill,
+  .mode-tab,
+  .seg-btn,
+  .theme-trigger,
+  .mode-btn,
+  .swatch-btn,
+  .textarea-shell,
+  .size-input-wrap,
+  .jump-nav a,
+  .credits a,
+  .legal-link,
+  body {
+    transition-property: color, background-color, border-color;
+    transition-duration: 90ms;
+  }
+  .btn-primary:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .skip-link:focus-visible {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+  }
+  .btn-primary {
+    border: 2px solid ButtonText;
+  }
+  .btn-primary:disabled,
+  .btn-primary[aria-disabled='true'] {
+    border-color: GrayText;
+    color: GrayText;
+  }
+  .progress-track {
+    border: 1px solid CanvasText;
+  }
+  .progress-fill {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  .progress-fill.is-indeterminate {
+    background: Highlight;
+    background-image: repeating-linear-gradient(
+      -45deg,
+      Highlight,
+      Highlight 10px,
+      Canvas 10px,
+      Canvas 20px
+    );
   }
 }

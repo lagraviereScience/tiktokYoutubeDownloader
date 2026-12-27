@@ -41,6 +41,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.isComposing) return;
     if (open && event.key === 'Escape') {
       event.preventDefault();
       closeMenu(true);
@@ -71,14 +72,16 @@
     bind:this={triggerEl}
     type="button"
     class="theme-trigger"
+    title="Appearance and color theme"
     aria-label={`Appearance: ${mode} mode, ${activeOption.label} theme`}
+    aria-haspopup="dialog"
     aria-expanded={open}
     aria-controls={open ? 'tydl-theme-popover' : undefined}
     onclick={toggleMenu}
   >
     <span
       class="trigger-swatch"
-      style={`background-color: ${activeSwatch}; border-color: ${activeOption.ringHint};`}
+      style={`background-color: ${activeSwatch}; --ring-hint: ${activeOption.ringHint};`}
       aria-hidden="true"
     ></span>
     <span class="trigger-icon" aria-hidden="true">
@@ -87,7 +90,13 @@
   </button>
 
   {#if open}
-    <div id="tydl-theme-popover" class="theme-popover" aria-label="Appearance and color theme">
+    <div
+      id="tydl-theme-popover"
+      class="theme-popover"
+      role="dialog"
+      aria-modal="false"
+      aria-label="Appearance and color theme"
+    >
       <div class="pop-section">
         <span class="pop-label">Appearance</span>
         <div class="mode-toggle" role="group" aria-label="Appearance mode">
@@ -122,6 +131,7 @@
           {#each COLOR_THEMES as option (option.id)}
             {@const isSelected = theme === option.id}
             {@const swatchColor = mode === 'dark' ? option.darkSwatch : option.lightSwatch}
+            {@const swatchContrast = mode === 'dark' ? option.darkContrast : option.lightContrast}
             <button
               type="button"
               class="swatch-btn"
@@ -132,11 +142,11 @@
             >
               <span
                 class="swatch-dot"
-                style={`background-color: ${swatchColor}; border-color: ${option.ringHint};`}
+                style={`background-color: ${swatchColor}; --ring-hint: ${option.ringHint};`}
                 aria-hidden="true"
               >
                 {#if isSelected}
-                  <span class="swatch-check">{@html iconCheck}</span>
+                  <span class="swatch-check" style={`color: ${swatchContrast};`}>{@html iconCheck}</span>
                 {/if}
               </span>
               <span class="swatch-name">{option.label}</span>
@@ -158,9 +168,9 @@
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
-    min-height: 32px;
-    padding: 0 0.6rem;
-    border: 1px solid var(--color-border);
+    min-height: 36px;
+    padding: 0 0.65rem;
+    border: 1px solid var(--color-control-border);
     border-radius: var(--radius-chip);
     background: var(--color-surface);
     color: var(--color-text-secondary);
@@ -170,7 +180,7 @@
   }
 
   .theme-trigger:hover {
-    border-color: var(--color-border-strong);
+    border-color: var(--color-focus);
     color: var(--color-text);
     background: var(--color-surface-secondary);
   }
@@ -179,7 +189,7 @@
     width: 11px;
     height: 11px;
     border-radius: 999px;
-    border: 1px solid transparent;
+    border: 1px solid var(--ring-hint, transparent);
     flex-shrink: 0;
   }
 
@@ -288,9 +298,9 @@
     display: flex;
     align-items: center;
     gap: 0.5rem;
-    min-height: 36px;
+    min-height: 38px;
     padding: 0.35rem 0.5rem;
-    border: 1px solid var(--color-border);
+    border: 1px solid var(--color-control-border);
     border-radius: var(--radius-chip);
     background: var(--color-surface-secondary);
     color: var(--color-text);
@@ -306,12 +316,12 @@
   }
 
   .swatch-btn:hover:not(.is-active) {
-    border-color: var(--color-border-strong);
+    border-color: var(--color-focus);
     background: var(--color-surface);
   }
 
   .swatch-btn.is-active {
-    border-color: var(--color-accent-border);
+    border-color: var(--color-accent-strong);
     background: var(--color-accent-soft);
     color: var(--color-accent-text);
     font-weight: 600;
@@ -321,7 +331,7 @@
     width: 18px;
     height: 18px;
     border-radius: 999px;
-    border: 1px solid transparent;
+    border: 1px solid var(--ring-hint, transparent);
     display: grid;
     place-items: center;
     flex-shrink: 0;
@@ -331,7 +341,6 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    color: var(--color-primary-contrast);
   }
 
   .swatch-check :global(svg) {
@@ -340,9 +349,27 @@
   }
 
   .swatch-name {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.25;
+  }
+
+  @media (pointer: coarse) {
+    .theme-trigger,
+    .mode-btn,
+    .swatch-btn {
+      min-height: 44px;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .trigger-swatch,
+    .swatch-dot {
+      forced-color-adjust: none;
+      border: 1px solid CanvasText;
+    }
+    .mode-btn.is-active,
+    .swatch-btn.is-active {
+      border: 2px solid Highlight;
+    }
   }
 
   @media (max-width: 480px) {

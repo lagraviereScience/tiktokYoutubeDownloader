@@ -18,6 +18,7 @@
     remainingText: string;
     autoTriggered: boolean;
     retentionMinutes?: number;
+    cancelling?: boolean;
     onCancel: () => void;
     onReset: () => void;
     onManualDownload: () => void;
@@ -33,6 +34,7 @@
     remainingText,
     autoTriggered,
     retentionMinutes = 60,
+    cancelling = false,
     onCancel,
     onReset,
     onManualDownload,
@@ -40,6 +42,22 @@
     fallbackPending = false,
     fallbackError = null
   }: Props = $props();
+
+  let stageHeadingEl = $state<HTMLHeadingElement | null>(null);
+  let newDownloadBtnEl = $state<HTMLButtonElement | null>(null);
+
+  export function focusHeading() {
+    stageHeadingEl?.focus();
+  }
+
+  export function focusAfterCancel() {
+    if (newDownloadBtnEl) {
+      newDownloadBtnEl.focus();
+    } else {
+      pendingCancelFocus = true;
+      stageHeadingEl?.focus();
+    }
+  }
 
   const isOriginalJob = $derived(
     !job.audio_only && job.quality === 'original' && job.max_size_mb === null
@@ -151,6 +169,115 @@
 
   let isExpired = $derived(remainingText === 'Expired');
 
+  let prevJobId: string | null = null;
+  let prevStage: JobStage | null = null;
+  let prevFailed = 0;
+  let prevSse = true;
+  let prevWarningCount = 0;
+  let prevAutoTriggered = false;
+  let prevExpired = false;
+  let prevMilestone = -1;
+  let prevError: string | null = null;
+  let pendingCancelFocus = false;
+
+  // Milestone live-region announcer (avoids spamming every single item update on large playlists).
+  let liveAnnouncement = $state('');
+
+  $effect(() => {
+    const currentJobId = job.id;
+    if (prevJobId !== currentJobId) {
+      prevJobId = currentJobId;
+      prevStage = null;
+      prevFailed = 0;
+      prevSse = sseConnected;
+      prevWarningCount = 0;
+      prevAutoTriggered = false;
+      prevExpired = false;
+      prevMilestone = -1;
+      prevError = null;
+      pendingCancelFocus = false;
+      liveAnnouncement = '';
+    }
+
+    const msgs: string[] = [];
+    const stageChanged = prevStage !== job.stage;
+    if (stageChanged) {
+      let msg = STAGE_LABEL[job.stage];
+      if (job.total_items > 0) {
+        if (
+          job.stage === 'ready' ||
+          job.stage === 'direct_ready' ||
+          job.stage === 'completed' ||
+          job.stage === 'partial_failure'
+        ) {
+          msg += ` — ${job.completed_items} of ${job.total_items} ready`;
+          if (job.failed_items > 0) msg += `, ${job.failed_items} failed`;
+        } else {
+          msg += ` — ${job.total_items} item${job.total_items === 1 ? '' : 's'}`;
+        }
+      }
+      if (job.stage === 'failed' && job.error) {
+        msg += `: ${job.error}`;
+        prevError = job.error;
+      }
+      msgs.push(msg);
+      prevStage = job.stage;
+      prevMilestone = -1;
+
+      if (pendingCancelFocus && !isActive) {
+        pendingCancelFocus = false;
+        queueMicrotask(() => {
+          if (newDownloadBtnEl) newDownloadBtnEl.focus();
+          else stageHeadingEl?.focus();
+        });
+      }
+    } else if (job.total_items >= 4 && isActive) {
+      const ratio = job.completed_items / job.total_items;
+      const bucket = Math.floor(ratio * 4);
+      if (bucket > prevMilestone && bucket > 0 && bucket < 4) {
+        msgs.push(`${job.completed_items} of ${job.total_items} ready`);
+        prevMilestone = bucket;
+      }
+    }
+
+    if (job.error && job.error !== prevError && !stageChanged) {
+      msgs.push(job.error);
+      prevError = job.error;
+    }
+
+    if (job.failed_items > prevFailed && !stageChanged) {
+      msgs.push(`${job.failed_items} item${job.failed_items === 1 ? '' : 's'} failed`);
+    }
+    prevFailed = job.failed_items;
+
+    if (sseConnected !== prevSse) {
+      msgs.push(sseConnected ? 'Progress connection restored.' : 'Connection lost. Reconnecting…');
+      prevSse = sseConnected;
+    }
+
+    if (job.warnings.length > prevWarningCount) {
+      const added = job.warnings.slice(prevWarningCount);
+      msgs.push(...added);
+    }
+    prevWarningCount = job.warnings.length;
+
+    if (autoTriggered && !prevAutoTriggered && job.output_filename) {
+      msgs.push(`Download started automatically: ${job.output_filename}`);
+      prevAutoTriggered = true;
+    } else if (!autoTriggered) {
+      prevAutoTriggered = false;
+    }
+
+    if (isExpired && !prevExpired && job.output_kind === 'direct') {
+      msgs.push('Direct download link expired.');
+    }
+    prevExpired = isExpired;
+
+    if (msgs.length > 0) {
+      liveAnnouncement = msgs.join('. ');
+    }
+  });
+
   function encoderLabel(mode: EncoderMode): string {
     if (job.audio_only) {
       const fmtLabel = job.audio_format.toUpperCase();
@@ -206,21 +333,21 @@
 </script>
 
 <section class="job-sheet" aria-label="Download progress and results">
-  <span class="sr-only" aria-live="polite" aria-atomic="true">
-    {STAGE_LABEL[job.stage]}
-    {#if job.total_items > 0} — {job.completed_items} of {job.total_items} ready{/if}
+  <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+    {liveAnnouncement}
   </span>
   <div class="job-header">
     <div class="job-title-group">
       <div class="stage-heading-row">
         <span
           class="status-dot"
+          aria-hidden="true"
           class:is-active={isActive}
           class:is-ok={job.stage === 'ready' || job.stage === 'direct_ready' || job.stage === 'delivering' || job.stage === 'completed'}
           class:is-warn={job.stage === 'partial_failure'}
           class:is-danger={job.stage === 'failed' || job.stage === 'cancelled'}
         ></span>
-        <h2 class="stage-title">{STAGE_LABEL[job.stage]}</h2>
+        <h2 bind:this={stageHeadingEl} tabindex="-1" class="stage-title">{STAGE_LABEL[job.stage]}</h2>
         {#if !sseConnected && isActive}
           <span class="reconnect-chip">Reconnecting…</span>
         {/if}
@@ -232,12 +359,20 @@
 
     <div class="header-actions">
       {#if isActive}
-        <button type="button" class="btn-danger-outline" onclick={onCancel}>
+        <button
+          type="button"
+          class="btn-danger-outline"
+          disabled={cancelling}
+          aria-busy={cancelling}
+          onclick={onCancel}
+        >
           {@html iconClear}
-          <span>Cancel</span>
+          <span>{cancelling ? 'Cancelling…' : 'Cancel'}</span>
         </button>
       {:else}
-        <button type="button" class="btn-ghost" onclick={onReset}>New download</button>
+        <button bind:this={newDownloadBtnEl} type="button" class="btn-ghost" onclick={onReset}>
+          New download
+        </button>
       {/if}
     </div>
   </div>
@@ -249,23 +384,48 @@
         class="step-item"
         class:is-done={currentStepIndex > i}
         class:is-current={currentStepIndex === i}
+        aria-current={currentStepIndex === i ? 'step' : undefined}
       >
         <span class="step-marker" aria-hidden="true"></span>
-        <span class="step-label">{step.label}</span>
+        <span class="step-label">
+          {step.label}<span class="sr-only">
+            {job.stage === 'failed' || job.stage === 'cancelled'
+              ? ''
+              : currentStepIndex > i
+                ? ' (completed)'
+                : currentStepIndex === i
+                  ? ' (current step)'
+                  : ' (upcoming)'}
+          </span>
+        </span>
       </li>
     {/each}
   </ol>
 
   <!-- Overall progress bar -->
   <div class="overall-block">
-    <div class="progress-track">
+    <div
+      class="progress-track"
+      role="progressbar"
+      aria-label={`Overall progress: ${STAGE_LABEL[job.stage]}`}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={!isIndeterminate && job.overall_progress !== null
+        ? Math.min(100, Math.max(0, Math.round(job.overall_progress)))
+        : undefined}
+      aria-valuetext={job.stage === 'failed' || job.stage === 'cancelled'
+        ? STAGE_LABEL[job.stage]
+        : isIndeterminate
+          ? `${STAGE_LABEL[job.stage]}, in progress`
+          : `${Math.min(100, Math.max(0, Math.round(job.overall_progress ?? 0)))}% — ${STAGE_LABEL[job.stage]}`}
+    >
       <div
         class="progress-fill"
         class:is-indeterminate={isIndeterminate}
         class:is-ok={job.stage === 'ready' || job.stage === 'direct_ready' || job.stage === 'delivering' || job.stage === 'completed'}
         class:is-warn={job.stage === 'partial_failure'}
         class:is-danger={job.stage === 'failed' || job.stage === 'cancelled'}
-        style={`width: ${Math.max(2, Math.round(job.overall_progress ?? 0))}%`}
+        style={`width: ${isIndeterminate ? 100 : Math.min(100, Math.max(0, Math.round(job.overall_progress ?? 0)))}%`}
       ></div>
     </div>
 
@@ -313,7 +473,7 @@
   {#if isDownloadable}
     <div class="download-bar">
       <div class="download-meta">
-        <span class="dl-icon" class:is-zip={job.output_kind === 'zip'}>
+        <span class="dl-icon" class:is-zip={job.output_kind === 'zip'} aria-hidden="true">
           {@html job.output_kind === 'zip' ? iconArchive : iconCheck}
         </span>
         <div>
@@ -345,7 +505,7 @@
             class="btn-primary dl-btn"
             download={job.output_filename ?? undefined}
             target={job.output_kind === 'direct' ? '_blank' : undefined}
-            rel="noopener"
+            rel={job.output_kind === 'direct' ? 'noopener noreferrer' : 'noopener'}
             onclick={onManualDownload}
           >
             {@html iconDownload}
@@ -356,6 +516,12 @@
                 Download {fileExtUpper(job.output_filename) || 'Audio'}
               {:else}
                 Download MP4
+              {/if}
+              {#if job.output_filename}
+                <span class="sr-only"> ({job.output_filename})</span>
+              {/if}
+              {#if job.output_kind === 'direct'}
+                <span class="sr-only"> (opens in a new tab)</span>
               {/if}
             </span>
           </a>
@@ -393,7 +559,7 @@
 
   {#if job.items.length > 0}
     <div class="items-wrap">
-      <div class="items-head">
+      <div class="items-head" aria-hidden="true">
         <span>{job.audio_only ? 'Audio' : 'Video'}</span>
         <span>Status &amp; Output</span>
       </div>
@@ -401,32 +567,46 @@
         {#each job.items as item (item.id)}
           <li class="item-row" class:is-failed={item.status === 'failed'}>
             <div class="item-main">
-              <span class="platform-icon" title={item.platform === 'youtube' ? 'YouTube' : 'TikTok'}>
+              <span class="platform-icon" aria-hidden="true">
                 {@html item.platform === 'youtube' ? iconYoutube : iconTiktok}
               </span>
               <div class="item-text">
-                <p class="item-title">{item.title}</p>
+                <p class="item-title">
+                  <span class="sr-only">{item.platform === 'youtube' ? 'YouTube: ' : 'TikTok: '}</span>{item.title}
+                </p>
                 {#if item.status === 'downloading' || item.status === 'verifying' || item.status === 'remuxing' || item.status === 'compressing'}
                   {@const pct = item.status === 'downloading' ? item.download_progress : item.status === 'verifying' ? null : item.compress_progress}
                   {@const itemIndeterminate = item.status === 'verifying' || (item.status === 'remuxing' && (pct === null || pct <= 0)) || pct === null}
+                  {@const itemStageWord = item.status === 'downloading' ? 'Downloading' : item.status === 'verifying' ? 'Verifying' : item.status === 'remuxing' ? 'Remuxing' : job.audio_only ? 'Extracting audio' : 'Encoding'}
                   <div class="item-progress">
-                    <div class="progress-track thin">
+                    <div
+                      class="progress-track thin"
+                      role="progressbar"
+                      aria-label={`${item.title}: ${itemStageWord}`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={!itemIndeterminate && pct !== null ? Math.round(pct) : undefined}
+                      aria-valuetext={itemIndeterminate ? `${itemStageWord}, in progress` : `${Math.round(pct ?? 0)}% — ${itemStageWord}`}
+                    >
                       <div
                         class="progress-fill"
                         class:is-indeterminate={itemIndeterminate}
-                        style={`width: ${Math.max(2, Math.round(pct ?? 0))}%`}
+                        style={`width: ${itemIndeterminate ? 100 : Math.min(100, Math.max(0, Math.round(pct ?? 0)))}%`}
                       ></div>
                     </div>
                     <span class="item-pct mono">
-                      {item.status === 'downloading'
-                        ? 'DL'
-                        : item.status === 'verifying'
-                          ? 'CHK'
-                          : item.status === 'remuxing'
-                            ? 'RMX'
-                            : job.audio_only
-                              ? 'AUD'
-                              : 'ENC'}
+                      <span aria-hidden="true">
+                        {item.status === 'downloading'
+                          ? 'DL'
+                          : item.status === 'verifying'
+                            ? 'CHK'
+                            : item.status === 'remuxing'
+                              ? 'RMX'
+                              : job.audio_only
+                                ? 'AUD'
+                                : 'ENC'}
+                      </span>
+                      <span class="sr-only">{itemStageWord}</span>
                       {!itemIndeterminate && pct !== null ? ` ${Math.round(pct)}%` : ''}
                     </span>
                   </div>
@@ -565,9 +745,7 @@
     margin: 0.3rem 0 0;
     font-size: 0.84375rem;
     color: var(--color-ink-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
   }
 
   .header-actions {
@@ -925,9 +1103,30 @@
     border-color: var(--color-warning-border);
   }
 
+  @media (forced-colors: active) {
+    .status-dot {
+      border: 1px solid CanvasText;
+    }
+    .status-dot.is-active,
+    .status-dot.is-ok,
+    .step-item.is-done .step-marker,
+    .step-item.is-current .step-marker {
+      forced-color-adjust: none;
+      background: Highlight;
+    }
+    .status-dot.is-warn,
+    .status-dot.is-danger {
+      forced-color-adjust: none;
+      background: CanvasText;
+    }
+    .step-marker {
+      border: 1px solid CanvasText;
+    }
+  }
+
   @media (max-width: 640px) {
     .stepper {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
       row-gap: 0.6rem;
     }
     .item-row {

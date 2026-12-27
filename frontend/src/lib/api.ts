@@ -94,10 +94,18 @@ export async function fetchJob(jobId: string, token: string): Promise<JobRecord>
 }
 
 export async function cancelJob(jobId: string, token: string): Promise<void> {
-  await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` }
   });
+  if (!res.ok) {
+    const payload = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof payload?.error === 'string'
+        ? payload.error
+        : 'Could not cancel this job.'
+    );
+  }
 }
 
 export async function sendHeartbeat(

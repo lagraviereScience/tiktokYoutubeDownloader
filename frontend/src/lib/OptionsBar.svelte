@@ -11,6 +11,8 @@
     maxSizeError?: string | null;
     disabled?: boolean;
     onAudioOnlyChange?: (checked: boolean) => void;
+    onMaxSizeBadInput?: (bad: boolean) => void;
+    onMaxSizeEdit?: () => void;
   }
 
   let {
@@ -20,7 +22,9 @@
     audioFormat = $bindable(),
     maxSizeError = null,
     disabled = false,
-    onAudioOnlyChange
+    onAudioOnlyChange,
+    onMaxSizeBadInput,
+    onMaxSizeEdit
   }: Props = $props();
 
   const presets: { value: QualityPreset; label: string; detail: string; audioDetail: string }[] = [
@@ -70,11 +74,17 @@
   />
 
   <div class="options-rail">
-    <fieldset class="option-group" {disabled}>
-      <legend id="tydl-quality-legend" class="option-label">
+    <div class="option-group">
+      <div id="tydl-quality-legend" class="option-label">
         {audioOnly ? 'Preferred audio quality' : 'Video quality'}
-      </legend>
-      <div class="segmented" role="radiogroup" aria-labelledby="tydl-quality-legend">
+      </div>
+      <div
+        class="segmented"
+        role="radiogroup"
+        aria-labelledby="tydl-quality-legend"
+        aria-describedby="tydl-quality-note"
+        aria-disabled={disabled || undefined}
+      >
         {#each presets as p, idx (p.value)}
           <button
             bind:this={radioButtons[idx]}
@@ -84,15 +94,16 @@
             tabindex={quality === p.value ? 0 : -1}
             class="seg-btn"
             class:is-active={quality === p.value}
+            {disabled}
             onclick={() => (quality = p.value)}
             onkeydown={(e) => handleRadioKeydown(e, idx)}
           >
-            <span class="seg-title">{p.label}</span>
+            <span class="seg-title">{p.label}</span><span class="sr-only">, </span>
             <span class="seg-detail mono">{audioOnly ? p.audioDetail : p.detail}</span>
           </button>
         {/each}
       </div>
-      <p class="option-note">
+      <p id="tydl-quality-note" class="option-note">
         {#if audioOnly}
           Used only when converting lossy formats (M4A, MP3, Opus). WAV and FLAC stay uncompressed/lossless.
         {:else if quality === 'original'}
@@ -101,7 +112,7 @@
           Never upscaled beyond the source resolution.
         {/if}
       </p>
-    </fieldset>
+    </div>
 
     <div class="option-group" class:is-field-disabled={audioOnly}>
       <label for="tydl-max-size" class="option-label">
@@ -121,21 +132,24 @@
           step="0.5"
           placeholder="e.g. 5"
           bind:value={maxSizeRaw}
+          oninput={(e) => {
+            onMaxSizeBadInput?.(e.currentTarget.validity.badInput);
+            onMaxSizeEdit?.();
+          }}
           disabled={maxSizeDisabled}
-          aria-invalid={!audioOnly && Boolean(maxSizeError)}
-          aria-describedby="max-size-hint"
+          aria-invalid={!audioOnly && Boolean(maxSizeError) ? true : undefined}
+          aria-describedby={!audioOnly && maxSizeError ? 'max-size-hint max-size-error' : 'max-size-hint'}
         />
         <span class="size-unit mono" aria-hidden="true">MB</span>
       </div>
-      <p
-        id="max-size-hint"
-        class="option-note"
-        class:note-danger={!audioOnly && Boolean(maxSizeError)}
-      >
+      {#if !audioOnly && maxSizeError}
+        <p id="max-size-error" class="option-error" role="status">
+          Error: {maxSizeError}
+        </p>
+      {/if}
+      <p id="max-size-hint" class="option-note">
         {#if audioOnly}
           Maximum video size is only available for video downloads. Your value is saved for video mode.
-        {:else if maxSizeError}
-          {maxSizeError}
         {:else if budgetPreview && budgetPreview.feasible}
           {quality === 'original' ? 'Size cap applies only if a video exceeds it (per video)' : 'Per video (total/ZIP may be larger)'} · 1 min clip: audio <span class="mono">{Math.round(budgetPreview.audio_bps / 1000)}k</span>, video <span class="mono">{Math.round(budgetPreview.video_bps / 1000)}k</span>
         {:else if budgetPreview && !budgetPreview.feasible}
@@ -205,7 +219,7 @@
     padding: 3px;
     min-height: 52px;
     height: auto;
-    border: 1px solid var(--color-border-strong);
+    border: 1px solid var(--color-control-border);
     border-radius: var(--radius-control);
     background: var(--color-surface-secondary);
     gap: 3px;
@@ -237,8 +251,17 @@
   .seg-btn.is-active {
     background: var(--color-surface);
     color: var(--color-accent-text);
-    border-color: var(--color-accent-border);
-    box-shadow: var(--shadow-control);
+    border-color: var(--color-accent-strong);
+    box-shadow: var(--shadow-control), inset 0 -2px 0 var(--color-accent-strong);
+  }
+
+  @media (forced-colors: active) {
+    .seg-btn.is-active {
+      border: 2px solid Highlight;
+    }
+    .size-input-wrap:has(input:focus-visible) {
+      outline: 2px solid Highlight;
+    }
   }
 
   .seg-title {
@@ -264,20 +287,20 @@
 
   .size-input-wrap {
     display: flex;
-    align-items: center;
-    border: 1px solid var(--color-border-strong);
+    align-items: stretch;
+    border: 1px solid var(--color-control-border);
     border-radius: var(--radius-control);
     background: var(--color-surface);
-    height: 52px;
-    overflow: hidden;
+    min-height: 52px;
+    height: auto;
     transition: border-color 160ms var(--ease-out-expo),
-      background-color 160ms var(--ease-out-expo),
-      box-shadow 160ms var(--ease-out-expo);
+      background-color 160ms var(--ease-out-expo);
   }
 
-  .size-input-wrap:focus-within:not(.is-disabled) {
+  .size-input-wrap:has(input:focus-visible):not(.is-disabled) {
     border-color: var(--color-focus);
-    box-shadow: 0 0 0 3px var(--color-focus-ring);
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
   }
 
   .size-input-wrap.has-error {
@@ -330,6 +353,8 @@
     align-items: center;
     background: var(--color-surface-secondary);
     border-left: 1px solid var(--color-border);
+    border-start-end-radius: calc(var(--radius-control) - 1px);
+    border-end-end-radius: calc(var(--radius-control) - 1px);
     color: var(--color-text-secondary);
     font-size: 0.8125rem;
     font-weight: 500;
@@ -339,6 +364,14 @@
     background: var(--color-disabled-bg);
     border-left-color: var(--color-disabled-border);
     color: var(--color-disabled-text);
+  }
+
+  .option-error {
+    margin: 0.45rem 0 0;
+    font-size: 0.78rem;
+    font-weight: 500;
+    color: var(--color-error);
+    line-height: 1.4;
   }
 
   .note-danger {
