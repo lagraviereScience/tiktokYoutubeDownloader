@@ -1,4 +1,4 @@
-import type { HealthInfo, JobRecord, QualityPreset } from './types';
+import type { AudioFormat, HealthInfo, JobRecord, QualityPreset } from './types';
 
 export interface CreateJobResult {
   job: JobRecord;
@@ -55,7 +55,9 @@ export async function createJob(
   quality: QualityPreset,
   maxSizeMb: number | null,
   downloadEntirePlaylist = true,
-  audioOnly = false
+  audioOnly = false,
+  audioFormat: AudioFormat = 'm4a',
+  preferDirect = false
 ): Promise<CreateJobResult> {
   const res = await fetch('/api/jobs', {
     method: 'POST',
@@ -65,7 +67,9 @@ export async function createJob(
       quality,
       max_size_mb: audioOnly ? null : maxSizeMb,
       audio_only: audioOnly,
-      download_entire_playlist: downloadEntirePlaylist
+      audio_format: audioFormat,
+      download_entire_playlist: downloadEntirePlaylist,
+      prefer_direct: preferDirect
     })
   });
 
@@ -110,6 +114,25 @@ export async function sendHeartbeat(
 
 export function buildDownloadUrl(jobId: string, token: string): string {
   return `/api/jobs/${encodeURIComponent(jobId)}/download?token=${encodeURIComponent(token)}`;
+}
+
+export function buildDirectDownloadUrl(jobId: string, token: string): string {
+  return `/api/jobs/${encodeURIComponent(jobId)}/direct?token=${encodeURIComponent(token)}`;
+}
+
+export async function requestServerFallback(jobId: string, token: string): Promise<void> {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/fallback`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (!res.ok) {
+    const payload = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof payload?.error === 'string'
+        ? payload.error
+        : 'Could not switch to server download.'
+    );
+  }
 }
 
 /**

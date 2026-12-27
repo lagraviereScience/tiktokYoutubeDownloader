@@ -13,9 +13,11 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use tydl_core::{is_valid_yt_id, validate_single_url};
+use tydl_core::{is_valid_yt_id, validate_single_url, AudioFormat};
 
-use crate::security::{ensure_file_within_dir, verify_url_resolves_public};
+use crate::security::{
+    ensure_file_within_dir, resolve_and_validate_direct_media_url, verify_url_resolves_public,
+};
 
 const MAX_METADATA_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PROGRESS_LINE_BYTES: usize = 16 * 1024;
@@ -337,8 +339,269 @@ where
     .await
 }
 
+/// Result of attempting to extract a browser-direct MP4 URL without downloading media bytes.
+#[derive(Clone)]
+pub struct DirectUrlResult {
+    pub media_url: String,
+    pub id: String,
+    pub title: String,
+    pub duration_seconds: Option<f64>,
+    pub file_size_bytes: Option<u64>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl std::fmt::Debug for DirectUrlResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectUrlResult")
+            .field("media_url", &"<redacted>")
+            .field("id", &self.id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct YtDlpDirectJson {
+    id: Option<String>,
+    title: Option<String>,
+    ext: Option<String>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    protocol: Option<String>,
+    url: Option<String>,
+    duration: Option<f64>,
+    filesize: Option<u64>,
+    filesize_approx: Option<u64>,
+    cookies: Option<String>,
+    http_headers: Option<std::collections::HashMap<String, String>>,
+}
+
+/// Attempt to extract a cookie-free, public, allowlisted single-file MP4 (`h264` + `aac`)
+/// media URL directly from `yt-dlp` without transferring video bytes through the server.
+///
+/// Never logs the signed media URL. Returns `Err(short_reason)` so callers fall back
+/// cleanly and automatically to server-side downloading.
+pub async fn extract_direct_mp4_url(
+    ytdlp_bin: &str,
+    cache_dir: &Path,
+    url: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<DirectUrlResult, String> {
+    if validate_single_url(url).is_err() {
+        return Err("unsupported link".to_owned());
+    }
+    let url_for_dns = url.to_owned();
+    tokio::task::spawn_blocking(move || verify_url_resolves_public(&url_for_dns))
+        .await
+        .map_err(|_| "host check failed".to_owned())??;
+
+    let mut cmd = Command::new(ytdlp_bin);
+    configure_base_env(&mut cmd, cache_dir);
+    cmd.args([
+        "--ignore-config",
+        "--no-exec",
+        "--no-mark-watched",
+        "--no-warnings",
+        "--no-color",
+        "--no-playlist",
+        "--js-runtimes",
+        "node",
+        "--skip-download",
+        "--dump-single-json",
+        "-f",
+        "b[ext=mp4][vcodec^=avc1][acodec^=mp4a]/b[ext=mp4][vcodec^=h264][acodec^=aac]",
+        "--",
+    ])
+    .arg(url)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "direct extractor unavailable".to_owned())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "direct extractor output unavailable".to_owned())?;
+
+    let stdout_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 32 * 1024];
+        loop {
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break Ok(out),
+                Ok(n) => {
+                    if out.len().saturating_add(n) > MAX_METADATA_JSON_BYTES {
+                        break Err("metadata too large".to_owned());
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break Err("metadata stream error".to_owned()),
+            }
+        }
+    });
+
+    let extract_deadline = tokio::time::Instant::now() + timeout;
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            terminate_child(&mut child).await;
+            stdout_task.abort();
+            return Err("Cancelled".to_owned());
+        }
+        res = tokio::time::timeout(timeout, child.wait()) => match res {
+            Ok(Ok(s)) => s,
+            Ok(Err(_)) => {
+                stdout_task.abort();
+                return Err("extractor error".to_owned());
+            }
+            Err(_) => {
+                terminate_child(&mut child).await;
+                stdout_task.abort();
+                return Err("extraction timed out".to_owned());
+            }
+        }
+    };
+
+    if !status.success() {
+        stdout_task.abort();
+        return Err("no single-file MP4 stream available".to_owned());
+    }
+
+    let rem_stdout = extract_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let bytes = tokio::time::timeout(rem_stdout.max(Duration::from_secs(1)), stdout_task)
+        .await
+        .map_err(|_| "metadata read timed out".to_owned())?
+        .map_err(|_| "metadata read failed".to_owned())??;
+    let info: YtDlpDirectJson =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid metadata".to_owned())?;
+
+    let proto_ok = info
+        .protocol
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+    let ext_ok = info
+        .ext
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    let v_ok = info
+        .vcodec
+        .as_deref()
+        .is_some_and(|v| v.starts_with("avc1") || v == "h264");
+    let a_ok = info
+        .acodec
+        .as_deref()
+        .is_some_and(|a| a.starts_with("mp4a") || a == "aac");
+    if !proto_ok || !ext_ok || !v_ok || !a_ok {
+        return Err("stream is not standalone HTTPS H.264/AAC MP4".to_owned());
+    }
+
+    if info.cookies.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        return Err("source requires session cookies".to_owned());
+    }
+    if let Some(hdrs) = &info.http_headers {
+        let needs_auth = hdrs.keys().any(|k| {
+            k.eq_ignore_ascii_case("cookie")
+                || k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("proxy-authorization")
+        });
+        if needs_auth {
+            return Err("source requires authenticated headers".to_owned());
+        }
+    }
+
+    let media_url = info
+        .url
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| "no direct media URL returned".to_owned())?;
+
+    // Strict SSRF + HTTPS + CDN allowlist validation, returning pinned public SocketAddrs
+    // so reqwest cannot hit a DNS-rebinding TOCTOU during the preflight HEAD probe.
+    let url_to_check = media_url.clone();
+    let (parsed_url, pinned_addrs) =
+        tokio::task::spawn_blocking(move || resolve_and_validate_direct_media_url(&url_to_check))
+            .await
+            .map_err(|_| "direct URL check failed".to_owned())??;
+
+    let Some(host) = parsed_url.host_str() else {
+        return Err("direct media URL missing host".to_owned());
+    };
+    let probe_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &pinned_addrs)
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|_| "probe client failed".to_owned())?;
+    let probe_res = tokio::select! {
+        _ = cancel.cancelled() => return Err("Cancelled".to_owned()),
+        r = probe_client.head(parsed_url.as_str()).send() => r,
+    };
+    match probe_res {
+        Ok(resp)
+            if resp.status().is_success()
+                || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT =>
+        {
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let ct_ok = matches!(
+                ct.as_str(),
+                "video/mp4" | "application/octet-stream" | "binary/octet-stream"
+            );
+            if !ct_ok {
+                return Err("CDN did not return MP4 media type".to_owned());
+            }
+        }
+        Ok(_) => return Err("CDN blocked headerless browser access".to_owned()),
+        Err(_) => return Err("CDN preflight check failed".to_owned()),
+    }
+
+    let default_exp = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let url_exp = parsed_url
+        .query_pairs()
+        .filter(|(k, _)| {
+            k.eq_ignore_ascii_case("expire") || k.eq_ignore_ascii_case("x-expires")
+        })
+        .filter_map(|(_, v)| v.parse::<i64>().ok())
+        .filter_map(|ts| chrono::DateTime::from_timestamp(ts, 0))
+        .map(|dt| dt - chrono::Duration::seconds(30))
+        .min();
+    let expires_at = url_exp.map_or(default_exp, |e| e.min(default_exp));
+    if expires_at <= chrono::Utc::now() + chrono::Duration::seconds(15) {
+        return Err("direct media URL expired too soon".to_owned());
+    }
+
+    let id = info
+        .id
+        .map(|s| sanitize_id_hint(&s))
+        .unwrap_or_else(|| "video".to_owned());
+    let title = info
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| id.clone());
+
+    Ok(DirectUrlResult {
+        media_url: String::from(parsed_url),
+        id,
+        title,
+        duration_seconds: info.duration,
+        file_size_bytes: info.filesize.or(info.filesize_approx),
+        expires_at,
+    })
+}
+
 /// Download the best available audio stream (without video when offered by the platform)
-/// to `work_dir` using `yt-dlp`.
+/// to `work_dir` using `yt-dlp`, preferring the format matching `audio_format` to avoid
+/// unnecessary transcoding.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_audio<F>(
     ytdlp_bin: &str,
@@ -346,6 +609,7 @@ pub async fn download_audio<F>(
     cache_dir: &Path,
     url: &str,
     work_dir: &Path,
+    audio_format: AudioFormat,
     max_filesize_bytes: u64,
     timeout: Duration,
     cancel: &CancellationToken,
@@ -354,11 +618,16 @@ pub async fn download_audio<F>(
 where
     F: FnMut(f32) + Send,
 {
-    // Prefer direct audio-only containers that copy losslessly without transcoding (m4a/mp3/opus/ogg/flac).
-    // Trailing `/b` handles platforms such as TikTok that sometimes publish only muxed video+audio streams;
-    // FFmpeg then strips the video track with `-vn -c:a copy`.
+    let primary_selector = match audio_format {
+        AudioFormat::M4a => "ba[ext=m4a]/ba[acodec^=mp4a]/ba[ext=mp3]/ba[ext=opus]/ba/b",
+        AudioFormat::Mp3 => "ba[ext=mp3]/ba[ext=m4a]/ba[ext=opus]/ba/b",
+        AudioFormat::Opus => "ba[ext=opus]/ba[acodec=opus]/ba[ext=webm]/ba[ext=m4a]/ba/b",
+        AudioFormat::Wav | AudioFormat::Flac => {
+            "ba[ext=flac]/ba[ext=wav]/ba[ext=opus]/ba[ext=m4a]/ba/b"
+        }
+    };
     let format_candidates = [
-        ("ba[ext=m4a]/ba[acodec^=mp4a]/ba[ext=mp3]/ba[ext=opus]/ba/b".to_owned(), ""),
+        (primary_selector.to_owned(), ""),
         ("ba[protocol^=m3u8]/b[protocol^=m3u8]".to_owned(), ""),
     ];
     download_with_candidates(

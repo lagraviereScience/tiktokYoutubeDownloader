@@ -14,6 +14,16 @@ use url::{Host, Url};
 use crate::config::IpCidr;
 
 const MAX_RATE_LIMITER_KEYS: usize = 10_000;
+const ALLOWED_DIRECT_CDN_SUFFIXES: &[&str] = &[
+    ".googlevideo.com",
+    ".tiktokcdn.com",
+    ".tiktokcdn-us.com",
+    ".tiktokcdn-eu.com",
+    ".tiktokv.com",
+    ".byteoversea.com",
+    ".ibytedtos.com",
+    ".muscdn.com",
+];
 
 /// Generate an unguessable 256-bit hex download/control token.
 #[must_use]
@@ -191,6 +201,62 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Validate an extracted direct media URL and return the normalized URL together with
+/// its verified public socket addresses (so callers can pin DNS in `reqwest` to eliminate
+/// DNS-rebinding TOCTOU between validation and the preflight `HEAD` request).
+pub fn resolve_and_validate_direct_media_url(raw_url: &str) -> Result<(Url, Vec<SocketAddr>), String> {
+    if !is_allowed_direct_cdn_url(raw_url) {
+        return Err("Direct media URL failed scheme or CDN allowlist check.".to_owned());
+    }
+    let parsed = Url::parse(raw_url).map_err(|_| "Direct media URL is invalid.".to_owned())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs = match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let mut resolved = Vec::new();
+            let iter = (domain, port)
+                .to_socket_addrs()
+                .map_err(|_| "Could not resolve direct media host.".to_owned())?;
+            for sock in iter {
+                if !is_public_ip(sock.ip()) {
+                    return Err("Resolved direct media host address is not permitted.".to_owned());
+                }
+                resolved.push(sock);
+            }
+            if resolved.is_empty() {
+                return Err("Direct media host resolved to no addresses.".to_owned());
+            }
+            resolved
+        }
+        _ => return Err("Direct media URL must use an allowlisted domain name.".to_owned()),
+    };
+    Ok((parsed, addrs))
+}
+
+/// Check only syntax + scheme + allowlist (no DNS lookup) for fast unit-testable validation.
+#[must_use]
+pub fn is_allowed_direct_cdn_url(raw_url: &str) -> bool {
+    if raw_url.len() > 8_192 {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some_and(|p| p != 443)
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    ALLOWED_DIRECT_CDN_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix) && lower.len() > suffix.len())
+}
+
 /// Defense-in-depth DNS check: ensure URL host resolves only to public IPs.
 /// (Does not replace network-level egress filtering for redirects/rebinding.)
 pub fn verify_url_resolves_public(raw_url: &str) -> Result<(), String> {
@@ -308,5 +374,18 @@ mod tests {
         assert!(rl.check_and_record(ip));
         assert!(rl.check_and_record(ip));
         assert!(!rl.check_and_record(ip));
+    }
+
+    #[test]
+    fn direct_cdn_allowlist_accepts_only_known_https_media_hosts() {
+        assert!(is_allowed_direct_cdn_url("https://rr1---sn-ab5l6nzy.googlevideo.com/videoplayback?id=1"));
+        assert!(is_allowed_direct_cdn_url("https://v16-webapp-prime.tiktokcdn.com/video/tos/abc"));
+        assert!(!is_allowed_direct_cdn_url("http://rr1.googlevideo.com/videoplayback"));
+        assert!(!is_allowed_direct_cdn_url("https://evil.example.com/video.mp4"));
+        assert!(!is_allowed_direct_cdn_url("https://googlevideo.com/video.mp4"));
+        assert!(!is_allowed_direct_cdn_url("https://user:pass@rr1.googlevideo.com/v"));
+        assert!(!is_allowed_direct_cdn_url("https://rr1.googlevideo.com:8443/v"));
+        assert!(!is_allowed_direct_cdn_url("https://random.akamaized.net/video.mp4"));
+        assert!(!is_allowed_direct_cdn_url("https://127.0.0.1/video.mp4"));
     }
 }

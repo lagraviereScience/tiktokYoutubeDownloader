@@ -1,12 +1,13 @@
 <script lang="ts">
   import AudioOnlyToggle from './AudioOnlyToggle.svelte';
-  import type { QualityPreset } from './types';
+  import type { AudioFormat, QualityPreset } from './types';
   import { estimateBudget } from './wasm';
 
   interface Props {
     quality: QualityPreset;
     maxSizeRaw: string;
     audioOnly: boolean;
+    audioFormat: AudioFormat;
     maxSizeError?: string | null;
     disabled?: boolean;
     onAudioOnlyChange?: (checked: boolean) => void;
@@ -16,6 +17,7 @@
     quality = $bindable(),
     maxSizeRaw = $bindable(),
     audioOnly = $bindable(),
+    audioFormat = $bindable(),
     maxSizeError = null,
     disabled = false,
     onAudioOnlyChange
@@ -23,9 +25,9 @@
 
   const presets: { value: QualityPreset; label: string; detail: string; audioDetail: string }[] = [
     { value: 'original', label: 'Original', detail: 'No convert', audioDetail: 'Best copy' },
-    { value: 'small', label: 'Small', detail: '480p max', audioDetail: '128k AAC' },
-    { value: 'normal', label: 'Normal', detail: '720p max', audioDetail: '192k AAC' },
-    { value: 'high', label: 'High', detail: '1080p max', audioDetail: '256k AAC' }
+    { value: 'small', label: 'Small', detail: '480p max', audioDetail: 'Standard' },
+    { value: 'normal', label: 'Normal', detail: '720p max', audioDetail: 'Balanced' },
+    { value: 'high', label: 'High', detail: '1080p max', audioDetail: 'High' }
   ];
 
   let maxSizeDisabled = $derived(disabled || audioOnly);
@@ -63,6 +65,7 @@
 <div class="options-stack">
   <AudioOnlyToggle
     bind:checked={audioOnly}
+    bind:audioFormat
     {disabled}
     id="tydl-audio-only-adv"
     onChange={onAudioOnlyChange}
@@ -93,7 +96,7 @@
       </div>
       <p class="option-note">
         {#if audioOnly}
-          Original audio is kept when possible; this caps AAC bitrate only if conversion is needed.
+          Used only when converting lossy formats (M4A, MP3, Opus). WAV and FLAC stay uncompressed/lossless.
         {:else if quality === 'original'}
           Best compatible MP4 (H.264, up to 1080p on YouTube). Remuxes or transcodes only if needed.
         {:else}

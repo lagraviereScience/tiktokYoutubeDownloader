@@ -37,6 +37,7 @@ pub async fn run_cleanup_worker(state: AppState, shutdown: CancellationToken) {
 /// Extend expiry for actively streaming jobs (capped at absolute TTL), then delete expired & orphan dirs.
 pub async fn sweep_once(state: &AppState) {
     let now = Utc::now();
+    state.prune_expired_direct_urls(now);
 
     // 1. Repeatedly extend retention deadline by +retention_minutes for active streams,
     //    capped at created_at + max_retention_minutes to prevent indefinite disk pinning.
@@ -58,7 +59,7 @@ pub async fn sweep_once(state: &AppState) {
     match state.db.list_expired_job_ids(now) {
         Ok(expired) => {
             for job_id in expired {
-                if state.has_active_downloads(&job_id) {
+                if state.has_active_downloads(&job_id) || state.has_cancel_token(&job_id) {
                     continue;
                 }
                 let job_dir = state.config.jobs_dir().join(&job_id);
@@ -66,11 +67,12 @@ pub async fn sweep_once(state: &AppState) {
                     tracing::warn!(job_id = %job_id, error = %e, "failed removing expired job directory");
                     continue;
                 }
-                if state.has_active_downloads(&job_id) {
+                if state.has_active_downloads(&job_id) || state.has_cancel_token(&job_id) {
                     continue;
                 }
                 state.clear_cancel_token(&job_id);
                 state.remove_event_channel(&job_id);
+                state.remove_direct_url(&job_id);
                 if let Err(e) = state.db.delete_job(&job_id) {
                     tracing::warn!(job_id = %job_id, error = %e, "failed deleting expired job record");
                 } else {

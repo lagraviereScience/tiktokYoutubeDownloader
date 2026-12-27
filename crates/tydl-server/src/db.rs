@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tydl_core::{AudioStrategy, EncoderKind, ItemStatus, JobStage, Platform, QualityPreset};
+use tydl_core::{
+    AudioFormat, AudioStrategy, EncoderKind, ItemStatus, JobStage, Platform, QualityPreset,
+};
 
 /// Persistent job record returned to API callers (token is omitted in public snapshots).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +21,8 @@ pub struct JobRecord {
     pub max_size_mb: Option<f64>,
     #[serde(default)]
     pub audio_only: bool,
+    #[serde(default)]
+    pub audio_format: AudioFormat,
     pub total_items: usize,
     pub completed_items: usize,
     pub failed_items: usize,
@@ -83,6 +87,7 @@ impl Database {
                  quality TEXT NOT NULL,
                  max_size_mb REAL,
                  audio_only INTEGER NOT NULL DEFAULT 0,
+                 audio_format TEXT NOT NULL DEFAULT 'm4a',
                  total_items INTEGER NOT NULL DEFAULT 0,
                  completed_items INTEGER NOT NULL DEFAULT 0,
                  failed_items INTEGER NOT NULL DEFAULT 0,
@@ -148,6 +153,24 @@ impl Database {
                 )
                 .map_err(|e| format!("Failed to migrate jobs.audio_only column: {e}"))?;
             }
+            let has_audio_format = {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(jobs)")
+                    .map_err(|e| format!("Failed to inspect jobs schema: {e}"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| format!("Failed to query jobs columns: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to collect jobs columns: {e}"))?;
+                cols.iter().any(|c| c == "audio_format")
+            };
+            if !has_audio_format {
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN audio_format TEXT NOT NULL DEFAULT 'm4a'",
+                    [],
+                )
+                .map_err(|e| format!("Failed to migrate jobs.audio_format column: {e}"))?;
+            }
             Ok(())
         })();
         match migrate_res {
@@ -181,10 +204,10 @@ impl Database {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO jobs (
-                id, token, stage, quality, max_size_mb, audio_only, total_items, completed_items, failed_items,
+                id, token, stage, quality, max_size_mb, audio_only, audio_format, total_items, completed_items, failed_items,
                 active_items, current_title, overall_progress, encoder_mode, output_filename,
                 output_kind, output_size_bytes, warnings_json, error, created_at, updated_at, expires_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 job.id,
                 job.token,
@@ -192,6 +215,7 @@ impl Database {
                 enum_to_str(&job.quality),
                 job.max_size_mb,
                 i64::from(job.audio_only),
+                enum_to_str(&job.audio_format),
                 job.total_items as i64,
                 job.completed_items as i64,
                 job.failed_items as i64,
@@ -301,7 +325,7 @@ impl Database {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT id, token, stage, quality, max_size_mb, audio_only, total_items, completed_items,
+                "SELECT id, token, stage, quality, max_size_mb, audio_only, audio_format, total_items, completed_items,
                         failed_items, active_items, current_title, overall_progress, encoder_mode,
                         output_filename, output_kind, output_size_bytes, warnings_json, error,
                         created_at, updated_at, expires_at
@@ -310,10 +334,11 @@ impl Database {
                 |r| {
                     let stage_s: String = r.get(2)?;
                     let quality_s: String = r.get(3)?;
-                    let warnings_s: String = r.get(16)?;
-                    let created_s: String = r.get(18)?;
-                    let updated_s: String = r.get(19)?;
-                    let expires_s: String = r.get(20)?;
+                    let audio_fmt_s: String = r.get(6)?;
+                    let warnings_s: String = r.get(17)?;
+                    let created_s: String = r.get(19)?;
+                    let updated_s: String = r.get(20)?;
+                    let expires_s: String = r.get(21)?;
                     Ok(JobRecord {
                         id: r.get(0)?,
                         token: r.get(1)?,
@@ -321,18 +346,19 @@ impl Database {
                         quality: str_to_enum(&quality_s, QualityPreset::Original),
                         max_size_mb: r.get(4)?,
                         audio_only: r.get::<_, i64>(5)? != 0,
-                        total_items: r.get::<_, i64>(6)? as usize,
-                        completed_items: r.get::<_, i64>(7)? as usize,
-                        failed_items: r.get::<_, i64>(8)? as usize,
-                        active_items: r.get::<_, i64>(9)? as usize,
-                        current_title: r.get(10)?,
-                        overall_progress: r.get(11)?,
-                        encoder_mode: r.get(12)?,
-                        output_filename: r.get(13)?,
-                        output_kind: r.get(14)?,
-                        output_size_bytes: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+                        audio_format: str_to_enum(&audio_fmt_s, AudioFormat::M4a),
+                        total_items: r.get::<_, i64>(7)? as usize,
+                        completed_items: r.get::<_, i64>(8)? as usize,
+                        failed_items: r.get::<_, i64>(9)? as usize,
+                        active_items: r.get::<_, i64>(10)? as usize,
+                        current_title: r.get(11)?,
+                        overall_progress: r.get(12)?,
+                        encoder_mode: r.get(13)?,
+                        output_filename: r.get(14)?,
+                        output_kind: r.get(15)?,
+                        output_size_bytes: r.get::<_, Option<i64>>(16)?.map(|v| v as u64),
                         warnings: serde_json::from_str(&warnings_s).unwrap_or_default(),
-                        error: r.get(17)?,
+                        error: r.get(18)?,
                         created_at: parse_dt(&created_s),
                         updated_at: parse_dt(&updated_s),
                         expires_at: parse_dt(&expires_s),
@@ -449,7 +475,7 @@ impl Database {
                      active_items = 0,
                      updated_at = ?1,
                      expires_at = ?2
-                 WHERE stage IN ('queued','resolving_urls','extracting_playlists','downloading','remuxing','compressing','packaging_zip')",
+                 WHERE stage IN ('queued','resolving_urls','extracting_playlists','extracting_direct_url','direct_ready','downloading','remuxing','compressing','packaging_zip')",
                 params![now.to_rfc3339(), expiry.to_rfc3339()],
             )
             .map_err(|e| format!("fail_interrupted_jobs failed: {e}"))?;
@@ -559,6 +585,7 @@ mod tests {
             quality: QualityPreset::High,
             max_size_mb: None,
             audio_only: true,
+            audio_format: AudioFormat::Flac,
             total_items: 0,
             completed_items: 0,
             failed_items: 0,
@@ -583,6 +610,7 @@ mod tests {
         let reopened = Database::open(&tmp).expect("second open is idempotent");
         let loaded = reopened.get_job(&job.id).unwrap().unwrap();
         assert!(loaded.audio_only);
+        assert_eq!(loaded.audio_format, AudioFormat::Flac);
         assert_eq!(loaded.quality, QualityPreset::High);
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));

@@ -1,8 +1,10 @@
 export type Platform = 'youtube' | 'tiktok';
 export type LinkKind = 'video' | 'playlist';
 export type QualityPreset = 'original' | 'small' | 'normal' | 'high';
+export type AudioFormat = 'm4a' | 'mp3' | 'opus' | 'wav' | 'flac';
 export type EncoderKind = 'direct' | 'stream_copy' | 'nvenc' | 'cpu' | 'cpu_fallback';
 export type EncoderMode =
+  | 'browser_direct'
   | 'direct'
   | 'direct+remux'
   | 'mixed'
@@ -12,12 +14,20 @@ export type EncoderMode =
   | 'nvenc+cpu'
   | 'cpu'
   | 'cpu_fallback';
-export type AudioStrategy = 'copy' | 'transcode_aac';
+export type AudioStrategy =
+  | 'copy'
+  | 'transcode_aac'
+  | 'transcode_mp3'
+  | 'transcode_opus'
+  | 'transcode_wav'
+  | 'transcode_flac';
 
 export type JobStage =
   | 'queued'
   | 'resolving_urls'
   | 'extracting_playlists'
+  | 'extracting_direct_url'
+  | 'direct_ready'
   | 'downloading'
   | 'remuxing'
   | 'compressing'
@@ -100,6 +110,7 @@ export interface JobRecord {
   quality: QualityPreset;
   max_size_mb: number | null;
   audio_only: boolean;
+  audio_format: AudioFormat;
   total_items: number;
   completed_items: number;
   failed_items: number;
@@ -108,7 +119,7 @@ export interface JobRecord {
   overall_progress: number | null;
   encoder_mode: EncoderMode | null;
   output_filename: string | null;
-  output_kind: 'mp4' | 'audio' | 'zip' | null;
+  output_kind: 'mp4' | 'audio' | 'zip' | 'direct' | null;
   output_size_bytes: number | null;
   warnings: string[];
   error: string | null;

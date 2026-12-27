@@ -158,12 +158,72 @@ pub enum EncoderKind {
     CpuFallback,
 }
 
+/// User-selectable output format for Audio Only mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioFormat {
+    #[default]
+    M4a,
+    Mp3,
+    Opus,
+    Wav,
+    Flac,
+}
+
+impl AudioFormat {
+    /// File extension without leading dot.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::M4a => "m4a",
+            Self::Mp3 => "mp3",
+            Self::Opus => "opus",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+        }
+    }
+
+    /// Matching `ffprobe` codec name eligible for lossless `-c:a copy` without transcoding.
+    #[must_use]
+    pub const fn matching_codec(self) -> &'static str {
+        match self {
+            Self::M4a => "aac",
+            Self::Mp3 => "mp3",
+            Self::Opus => "opus",
+            Self::Wav => "pcm_s16le",
+            Self::Flac => "flac",
+        }
+    }
+
+    /// Whether FFmpeg should write `-movflags +faststart` for this container.
+    #[must_use]
+    pub const fn needs_faststart(self) -> bool {
+        matches!(self, Self::M4a)
+    }
+
+    /// HTTP `Content-Type` header value matching the container/codec.
+    #[must_use]
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::M4a => "audio/mp4",
+            Self::Mp3 => "audio/mpeg",
+            Self::Opus => "audio/ogg; codecs=opus",
+            Self::Wav => "audio/wav",
+            Self::Flac => "audio/flac",
+        }
+    }
+}
+
 /// Audio processing strategy used for an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioStrategy {
     Copy,
     TranscodeAac,
+    TranscodeMp3,
+    TranscodeOpus,
+    TranscodeWav,
+    TranscodeFlac,
 }
 
 /// Overall job lifecycle stage.
@@ -173,6 +233,8 @@ pub enum JobStage {
     Queued,
     ResolvingUrls,
     ExtractingPlaylists,
+    ExtractingDirectUrl,
+    DirectReady,
     Downloading,
     Remuxing,
     Compressing,

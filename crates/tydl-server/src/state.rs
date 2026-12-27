@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
+use tydl_core::ValidatedLink;
 
 use crate::capabilities::MediaCapabilities;
 use crate::config::AppConfig;
@@ -13,6 +15,23 @@ use crate::db::{Database, JobRecord};
 use crate::invidious::InvidiousClient;
 use crate::scheduler::Scheduler;
 use crate::security::RateLimiter;
+
+/// Short-lived direct media URL entry stored strictly in memory (never written to SQLite or logs).
+#[derive(Clone)]
+pub struct DirectMediaEntry {
+    pub url: String,
+    pub expires_at: DateTime<Utc>,
+    pub source_link: ValidatedLink,
+}
+
+impl std::fmt::Debug for DirectMediaEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectMediaEntry")
+            .field("url", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
 
 /// Shared state injected into Axum handlers and background workers.
 #[derive(Clone)]
@@ -29,6 +48,7 @@ pub struct AppState {
     pub cancel_tokens: Arc<Mutex<HashMap<String, (CancellationToken, Arc<AtomicBool>)>>>,
     pub event_channels: Arc<Mutex<HashMap<String, broadcast::Sender<JobRecord>>>>,
     pub active_downloads: Arc<Mutex<HashMap<String, usize>>>,
+    pub direct_urls: Arc<Mutex<HashMap<String, DirectMediaEntry>>>,
 }
 
 impl AppState {
@@ -58,7 +78,49 @@ impl AppState {
             cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
             event_channels: Arc::new(Mutex::new(HashMap::new())),
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
+            direct_urls: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Store a validated direct media URL strictly in memory for short-lived redirects.
+    pub fn store_direct_url(&self, job_id: &str, entry: DirectMediaEntry) {
+        let mut map = lock_unpoison(&self.direct_urls, "direct_urls");
+        map.insert(job_id.to_owned(), entry);
+    }
+
+    /// Retrieve an unexpired direct media URL if still valid.
+    #[must_use]
+    pub fn get_direct_url(&self, job_id: &str, now: DateTime<Utc>) -> Option<DirectMediaEntry> {
+        let map = lock_unpoison(&self.direct_urls, "direct_urls");
+        map.get(job_id)
+            .filter(|e| e.expires_at > now)
+            .cloned()
+    }
+
+    /// Atomically consume a direct-download entry to launch a single-shot server-side fallback.
+    /// Returns `Some(source_link)` only once so repeated clicks never spawn duplicate downloads.
+    pub fn take_direct_for_fallback(&self, job_id: &str) -> Option<ValidatedLink> {
+        let mut map = lock_unpoison(&self.direct_urls, "direct_urls");
+        map.remove(job_id).map(|entry| entry.source_link)
+    }
+
+    /// Return whether `job_id` currently has an active in-flight worker cancel token.
+    #[must_use]
+    pub fn has_cancel_token(&self, job_id: &str) -> bool {
+        let map = lock_unpoison(&self.cancel_tokens, "cancel_tokens");
+        map.contains_key(job_id)
+    }
+
+    /// Remove any stored direct media URL for `job_id`.
+    pub fn remove_direct_url(&self, job_id: &str) {
+        let mut map = lock_unpoison(&self.direct_urls, "direct_urls");
+        map.remove(job_id);
+    }
+
+    /// Drop expired in-memory direct media URLs so signed URLs are not retained past TTL.
+    pub fn prune_expired_direct_urls(&self, now: DateTime<Utc>) {
+        let mut map = lock_unpoison(&self.direct_urls, "direct_urls");
+        map.retain(|_, entry| entry.expires_at > now);
     }
 
     /// Register and return a cancellation token + atomic flag (for blocking ZIP tasks).

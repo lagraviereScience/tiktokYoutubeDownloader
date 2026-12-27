@@ -14,7 +14,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tydl_core::{
-    compute_size_budget, mb_to_bytes, AudioStrategy, EncoderKind, QualityPreset, SizeBudget,
+    compute_size_budget, mb_to_bytes, AudioFormat, AudioStrategy, EncoderKind, QualityPreset,
+    SizeBudget,
 };
 
 use crate::scheduler::Scheduler;
@@ -84,16 +85,20 @@ pub fn copyable_audio_container(codec: Option<&str>) -> Option<(&'static str, bo
     }
 }
 
-/// Extract audio only (strictly `-vn`), preferring lossless stream copy into a matching
-/// container (`.m4a`, `.mp3`, `.opus`, `.ogg`, `.flac`) and falling back to bounded CPU AAC
-/// encoding (`.m4a`) only when necessary. Never consumes a GPU video-encoding slot.
+/// Extract audio only (strictly `-vn`) in the user-requested [`AudioFormat`].
+///
+/// Uses lossless stream copy (`-c:a copy`) when the source codec already matches
+/// `target_format`, and falls back to bounded CPU encoding (`acquire_cpu`) with
+/// high-quality codec-specific settings otherwise. Never consumes a GPU slot.
 #[allow(clippy::too_many_arguments)]
 pub async fn extract_audio_only<F>(
     ffmpeg_bin: &str,
     input: &Path,
     work_dir: &Path,
     info: &MediaInfo,
+    target_format: AudioFormat,
     quality: QualityPreset,
+    max_output_bytes: Option<u64>,
     timeout: Duration,
     scheduler: &Scheduler,
     cancel: &CancellationToken,
@@ -107,8 +112,10 @@ where
     }
 
     let deadline = tokio::time::Instant::now() + timeout;
+    let ext = target_format.extension();
+    let matches_source = info.audio_codec.as_deref() == Some(target_format.matching_codec());
 
-    if let Some((ext, faststart)) = copyable_audio_container(info.audio_codec.as_deref()) {
+    if matches_source {
         let out_path = work_dir.join(format!("audio_out.{ext}"));
         let rem_io = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem_io.is_zero() {
@@ -126,7 +133,7 @@ where
             ffmpeg_bin,
             input,
             &out_path,
-            faststart,
+            target_format.needs_faststart(),
             rem_copy,
             cancel,
         )
@@ -160,13 +167,14 @@ where
                 let _ = tokio::fs::remove_file(&out_path).await;
                 tracing::info!(
                     codec = ?info.audio_codec,
-                    "audio stream copy failed; falling back to CPU AAC transcode"
+                    target = ext,
+                    "audio stream copy failed; falling back to CPU audio transcode"
                 );
             }
         }
     }
 
-    // Transcode fallback uses CPU encoding pool (bounded by MAX_PARALLEL_CPU_ENCODINGS),
+    // Transcode path uses CPU encoding pool (bounded by MAX_PARALLEL_CPU_ENCODINGS),
     // never occupying a GPU video-encoding slot.
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
@@ -181,16 +189,17 @@ where
         return Err("Audio extraction timed out.".to_owned());
     }
 
-    let out_path = work_dir.join("audio_out.m4a");
-    let target_bps = choose_audio_fallback_bps(info.audio_bitrate_bps, quality);
-    let target_kbps = (target_bps / 1000).max(64);
+    let out_path = work_dir.join(format!("audio_out.{ext}"));
+    let (strategy, reported_kbps) = choose_audio_transcode_params(target_format, info.audio_bitrate_bps, quality);
 
-    if let Err(err) = run_audio_aac_transcode(
+    if let Err(err) = run_audio_transcode(
         ffmpeg_bin,
         input,
         &out_path,
+        target_format,
         info.duration_seconds,
-        target_kbps,
+        reported_kbps.map(u64::from),
+        max_output_bytes,
         rem_encode,
         cancel,
         &mut on_progress,
@@ -210,16 +219,50 @@ where
 
     Ok(AudioExtractResult {
         temp_path: out_path,
-        extension: "m4a",
+        extension: ext,
         output_size_bytes: actual,
         encoder_used: EncoderKind::Cpu,
-        audio_strategy: AudioStrategy::TranscodeAac,
-        audio_bitrate_kbps: Some(target_kbps as u32),
-        warning: Some(
-            "Original audio format required conversion; saved as high-quality AAC (.m4a)."
-                .to_owned(),
-        ),
+        audio_strategy: strategy,
+        audio_bitrate_kbps: reported_kbps,
+        warning: None,
     })
+}
+
+fn choose_audio_transcode_params(
+    target: AudioFormat,
+    source_bitrate_bps: Option<u64>,
+    quality: QualityPreset,
+) -> (AudioStrategy, Option<u32>) {
+    match target {
+        AudioFormat::M4a => {
+            let kbps = (choose_audio_fallback_bps(source_bitrate_bps, quality) / 1000).max(64);
+            (AudioStrategy::TranscodeAac, Some(kbps as u32))
+        }
+        AudioFormat::Mp3 => {
+            let preset_kbps = match quality {
+                QualityPreset::Small => 128,
+                QualityPreset::Normal => 192,
+                QualityPreset::High | QualityPreset::Original => 256,
+            };
+            let kbps = source_bitrate_bps
+                .map(|src| ((src.saturating_add(32_000)) / 1000).min(preset_kbps).max(64) as u32)
+                .unwrap_or(preset_kbps as u32);
+            (AudioStrategy::TranscodeMp3, Some(kbps))
+        }
+        AudioFormat::Opus => {
+            let preset_kbps = match quality {
+                QualityPreset::Small => 96,
+                QualityPreset::Normal => 128,
+                QualityPreset::High | QualityPreset::Original => 192,
+            };
+            let kbps = source_bitrate_bps
+                .map(|src| ((src.saturating_add(32_000)) / 1000).min(preset_kbps).max(48) as u32)
+                .unwrap_or(preset_kbps as u32);
+            (AudioStrategy::TranscodeOpus, Some(kbps))
+        }
+        AudioFormat::Wav => (AudioStrategy::TranscodeWav, None),
+        AudioFormat::Flac => (AudioStrategy::TranscodeFlac, None),
+    }
 }
 
 async fn run_audio_copy(
@@ -290,12 +333,14 @@ async fn run_audio_copy(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_audio_aac_transcode<F>(
+async fn run_audio_transcode<F>(
     ffmpeg_bin: &str,
     input: &Path,
     output: &Path,
+    target_format: AudioFormat,
     duration_seconds: f64,
-    target_kbps: u64,
+    target_kbps: Option<u64>,
+    max_output_bytes: Option<u64>,
     timeout: Duration,
     cancel: &CancellationToken,
     on_progress: &mut F,
@@ -317,21 +362,34 @@ where
         "-i",
     ])
     .arg(input)
-    .args([
-        "-vn",
-        "-map",
-        "0:a:0",
-        "-c:a",
-        "aac",
-        "-b:a",
-        &format!("{target_kbps}k"),
-        "-movflags",
-        "+faststart",
-        "-progress",
-        "pipe:1",
-        "-nostats",
-    ])
-    .arg(output)
+    .args(["-vn", "-map", "0:a:0"]);
+
+    match target_format {
+        AudioFormat::M4a => {
+            let kbps = target_kbps.unwrap_or(192);
+            cmd.args(["-c:a", "aac", "-b:a", &format!("{kbps}k"), "-movflags", "+faststart"]);
+        }
+        AudioFormat::Mp3 => {
+            let kbps = target_kbps.unwrap_or(256);
+            cmd.args(["-c:a", "libmp3lame", "-b:a", &format!("{kbps}k")]);
+        }
+        AudioFormat::Opus => {
+            let kbps = target_kbps.unwrap_or(192);
+            cmd.args(["-c:a", "libopus", "-b:a", &format!("{kbps}k")]);
+        }
+        AudioFormat::Wav => {
+            cmd.args(["-c:a", "pcm_s16le"]);
+        }
+        AudioFormat::Flac => {
+            cmd.args(["-c:a", "flac", "-compression_level", "5"]);
+        }
+    }
+
+    if let Some(limit_bytes) = max_output_bytes {
+        cmd.args(["-fs", &limit_bytes.max(1_000_000).to_string()]);
+    }
+    cmd.args(["-progress", "pipe:1", "-nostats"])
+        .arg(output)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -1321,6 +1379,10 @@ fn apply_audio_codec_args(
             let akbps = (quality.target_audio_bps() / 1000).max(128);
             cmd.args(["-c:a", "aac", "-b:a", &format!("{akbps}k")]);
         }
+        _ => {
+            let akbps = (quality.target_audio_bps() / 1000).max(128);
+            cmd.args(["-c:a", "aac", "-b:a", &format!("{akbps}k")]);
+        }
     }
 }
 
@@ -1426,5 +1488,15 @@ mod tests {
             ..info
         };
         assert!(!can_direct_deliver_mp4(Path::new("source.mp4"), &vp9, QualityPreset::Original, None));
+    }
+
+    #[test]
+    fn maps_all_audio_formats_to_expected_codecs_and_strategies() {
+        assert_eq!(choose_audio_transcode_params(AudioFormat::M4a, Some(128_000), QualityPreset::Original).0, AudioStrategy::TranscodeAac);
+        assert_eq!(choose_audio_transcode_params(AudioFormat::Mp3, Some(256_000), QualityPreset::Original), (AudioStrategy::TranscodeMp3, Some(256)));
+        assert_eq!(choose_audio_transcode_params(AudioFormat::Mp3, Some(128_000), QualityPreset::Original), (AudioStrategy::TranscodeMp3, Some(160)));
+        assert_eq!(choose_audio_transcode_params(AudioFormat::Opus, Some(128_000), QualityPreset::Normal), (AudioStrategy::TranscodeOpus, Some(128)));
+        assert_eq!(choose_audio_transcode_params(AudioFormat::Wav, Some(128_000), QualityPreset::Original), (AudioStrategy::TranscodeWav, None));
+        assert_eq!(choose_audio_transcode_params(AudioFormat::Flac, Some(128_000), QualityPreset::Original), (AudioStrategy::TranscodeFlac, None));
     }
 }

@@ -13,8 +13,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tydl_core::{
-    unique_media_filename, unique_mp4_filename, AudioStrategy, EncoderKind, ItemStatus, JobStage,
-    LinkKind, Platform, QualityPreset, ValidatedLink,
+    sanitize_mp4_filename, unique_media_filename, unique_mp4_filename, AudioFormat, AudioStrategy,
+    EncoderKind, ItemStatus, JobStage, LinkKind, Platform, QualityPreset, ValidatedLink,
 };
 use uuid::Uuid;
 
@@ -23,8 +23,8 @@ use crate::ffmpeg::{
     can_direct_deliver_mp4, extract_audio_only, probe_media, transcode_to_mp4, TranscodeRequest,
 };
 use crate::retention::directory_size_bytes;
-use crate::state::{lock_unpoison, AppState};
-use crate::ytdlp::{download_audio, download_video, resolve_url};
+use crate::state::{lock_unpoison, AppState, DirectMediaEntry};
+use crate::ytdlp::{download_audio, download_video, extract_direct_mp4_url, resolve_url};
 use crate::zip_pkg::create_mp4_zip;
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(350);
@@ -38,6 +38,8 @@ pub fn spawn_job(
     quality: QualityPreset,
     max_size_mb: Option<f64>,
     audio_only: bool,
+    audio_format: AudioFormat,
+    prefer_direct: bool,
     warnings: Vec<String>,
     force_zip: bool,
     queue_permit: OwnedSemaphorePermit,
@@ -54,6 +56,7 @@ pub fn spawn_job(
         quality,
         max_size_mb,
         audio_only,
+        audio_format,
         total_items: 0,
         completed_items: 0,
         failed_items: 0,
@@ -106,6 +109,7 @@ pub fn spawn_job(
             &state,
             &mut job_state,
             links,
+            prefer_direct,
             force_zip,
             &cancel,
             &cancel_flag,
@@ -118,6 +122,67 @@ pub fn spawn_job(
     });
 
     Ok(record)
+}
+
+/// Transition an existing `direct_ready` job into the server-side download pipeline
+/// without creating a duplicate job record.
+pub fn spawn_server_fallback(
+    state: AppState,
+    mut job_state: JobRecord,
+    link: ValidatedLink,
+    queue_permit: OwnedSemaphorePermit,
+) -> Result<(), String> {
+    let job_id = job_state.id.clone();
+    job_state.stage = JobStage::Queued;
+    job_state.encoder_mode = None;
+    job_state.output_kind = None;
+    job_state.output_filename = None;
+    job_state.output_size_bytes = None;
+    job_state.error = None;
+    job_state.warnings.push(
+        "Direct browser link failed or expired; switched automatically to server download."
+            .to_owned(),
+    );
+    job_state.expires_at = Utc::now() + ChronoDuration::minutes(state.config.retention_minutes);
+    job_state.updated_at = Utc::now();
+    // Register cancel token BEFORE publishing so cancellation and retention sweeps cannot race.
+    let (cancel, cancel_flag) = state.register_cancel_token(&job_id);
+    state.publish_job(&job_state);
+    tokio::spawn(async move {
+        let _queue_permit = queue_permit;
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timer_cancel = cancel.clone();
+        let timer_flag = cancel_flag.clone();
+        let timer_timed_out = timed_out.clone();
+        let total_timeout = Duration::from_secs(state.config.job_timeout_seconds);
+        let timeout_handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = timer_cancel.cancelled() => {}
+                _ = tokio::time::sleep(total_timeout) => {
+                    timer_timed_out.store(true, Ordering::Relaxed);
+                    timer_flag.store(true, Ordering::Relaxed);
+                    timer_cancel.cancel();
+                }
+            }
+        });
+
+        execute_job(
+            &state,
+            &mut job_state,
+            vec![link],
+            false,
+            false,
+            &cancel,
+            &cancel_flag,
+            &timed_out,
+        )
+        .await;
+
+        timeout_handle.abort();
+        state.clear_cancel_token(&job_state.id);
+    });
+
+    Ok(())
 }
 
 /// Thread-safe, strictly monotonic snapshot publisher for concurrent item workers.
@@ -203,10 +268,12 @@ enum ItemOutcome {
     Cancelled,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_job(
     state: &AppState,
     job: &mut JobRecord,
     links: Vec<ValidatedLink>,
+    prefer_direct: bool,
     force_zip: bool,
     cancel: &CancellationToken,
     cancel_flag: &Arc<AtomicBool>,
@@ -226,6 +293,76 @@ async fn execute_job(
             }
         }
     };
+
+    // Fast path: attempt browser-direct MP4 URL extraction for single Basic-mode videos
+    // (gated by `_job_permit` so Node-backed extractors stay bounded; never consumes
+    // server-side download, GPU encoding, or CPU encoding slots).
+    let direct_eligible = prefer_direct
+        && !job.audio_only
+        && !force_zip
+        && job.quality == QualityPreset::Original
+        && job.max_size_mb.is_none()
+        && links.len() == 1
+        && links[0].kind == LinkKind::Video
+        && links[0].playlist_id.is_none();
+
+    if direct_eligible {
+        job.stage = JobStage::ExtractingDirectUrl;
+        job.current_title = Some("Checking direct media URL".to_owned());
+        job.updated_at = Utc::now();
+        state.publish_job(job);
+
+        let link = &links[0];
+        let direct_timeout = Duration::from_secs(20);
+        match extract_direct_mp4_url(
+            &state.config.ytdlp_bin,
+            &state.config.cache_dir(),
+            &link.canonical_url,
+            direct_timeout,
+            cancel,
+        )
+        .await
+        {
+            Ok(direct) => {
+                let filename = sanitize_mp4_filename(&direct.title, &direct.id);
+                let now = Utc::now();
+                let exp = direct.expires_at;
+                state.store_direct_url(
+                    &job.id,
+                    DirectMediaEntry {
+                        url: direct.media_url,
+                        expires_at: exp,
+                        source_link: link.clone(),
+                    },
+                );
+                job.stage = JobStage::DirectReady;
+                job.encoder_mode = Some("browser_direct".to_owned());
+                job.output_kind = Some("direct".to_owned());
+                job.output_filename = Some(filename);
+                job.output_size_bytes = direct.file_size_bytes;
+                job.total_items = 1;
+                job.completed_items = 1;
+                job.active_items = 0;
+                job.overall_progress = Some(100.0);
+                job.current_title = Some(direct.title);
+                job.expires_at = exp;
+                job.updated_at = now;
+                tracing::info!(job_id = %job.id, "prepared browser-direct MP4 redirect (zero server media transfer)");
+                state.publish_job(job);
+                return;
+            }
+            Err(e) if e == "Cancelled" => {
+                mark_stopped(state, job, timed_out.load(Ordering::Relaxed));
+                return;
+            }
+            Err(reason) => {
+                tracing::info!(job_id = %job.id, reason = %reason, "direct browser link unavailable; falling back to server download");
+                job.warnings.push(format!(
+                    "Direct browser link unavailable ({reason}); downloading via server instead."
+                ));
+            }
+        }
+    }
 
     let job_dir = state.config.jobs_dir().join(&job.id);
     let out_dir = job_dir.join("output");
@@ -363,6 +500,7 @@ fn spawn_item_tasks(
     let quality = job.quality;
     let max_size_mb = job.max_size_mb;
     let audio_only = job.audio_only;
+    let audio_format = job.audio_format;
 
     for (idx, item) in job.items.iter().enumerate() {
         let state_item = state.clone();
@@ -389,6 +527,7 @@ fn spawn_item_tasks(
                 quality,
                 max_size_mb,
                 audio_only,
+                audio_format,
                 nvenc_available,
                 item_timeout,
                 cancel_item,
@@ -618,6 +757,7 @@ async fn process_single_item(
     quality: QualityPreset,
     max_size_mb: Option<f64>,
     audio_only: bool,
+    audio_format: AudioFormat,
     nvenc_available: bool,
     item_timeout: Duration,
     cancel: CancellationToken,
@@ -689,6 +829,7 @@ async fn process_single_item(
             &state.config.cache_dir(),
             &src_url,
             &item_work,
+            audio_format,
             state.config.max_source_filesize_bytes,
             item_timeout,
             &cancel,
@@ -798,12 +939,34 @@ async fn process_single_item(
     });
 
     if audio_only {
+        let jobs_dir_audio = state.config.jobs_dir();
+        let disk_used_audio =
+            tokio::task::spawn_blocking(move || directory_size_bytes(&jobs_dir_audio))
+                .await
+                .unwrap_or(0);
+        let remaining_quota = state
+            .config
+            .max_disk_usage_bytes
+            .saturating_sub(disk_used_audio)
+            .min(state.config.max_source_filesize_bytes);
+        if remaining_quota < 1_000_000 {
+            let _ = tokio::fs::remove_dir_all(&item_work).await;
+            fail_shared_item(
+                &state,
+                &shared,
+                idx,
+                "Server temporary storage is full; skipped audio conversion.".to_owned(),
+            );
+            return ItemOutcome::Failed { encoder: None };
+        }
         let audio_res = extract_audio_only(
             &state.config.ffmpeg_bin,
             &source_path,
             &item_work,
             &info,
+            audio_format,
             quality,
+            Some(remaining_quota),
             item_timeout,
             &state.scheduler,
             &cancel,

@@ -21,11 +21,13 @@ use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
-use tydl_core::{ascii_header_filename, parse_links, validate_max_size_mb, JobStage, QualityPreset};
+use tydl_core::{
+    ascii_header_filename, parse_links, validate_max_size_mb, AudioFormat, JobStage, QualityPreset,
+};
 
 use crate::db::JobRecord;
 use crate::error::AppError;
-use crate::jobs::spawn_job;
+use crate::jobs::{spawn_job, spawn_server_fallback};
 use crate::retention::directory_size_bytes;
 use crate::security::{ensure_file_within_dir, extract_client_ip, tokens_match};
 use crate::state::AppState;
@@ -44,8 +46,12 @@ pub struct CreateJobRequest {
     pub max_size_mb: Option<f64>,
     #[serde(default)]
     pub audio_only: bool,
+    #[serde(default)]
+    pub audio_format: AudioFormat,
     #[serde(default = "default_true")]
     pub download_entire_playlist: bool,
+    #[serde(default)]
+    pub prefer_direct: bool,
 }
 
 /// Response payload returned by `POST /api/jobs`.
@@ -205,6 +211,8 @@ pub async fn create_job(
         req.quality,
         max_size_mb,
         req.audio_only,
+        req.audio_format,
+        req.prefer_direct,
         warnings,
         force_zip,
         queue_permit,
@@ -316,6 +324,11 @@ pub async fn download_output(
     })?;
 
     let job = load_authorized_job(&state, &job_id, token)?;
+    if job.output_kind.as_deref() == Some("direct") {
+        return Err(AppError::Conflict(
+            "This job uses browser-direct delivery. Use /direct or /fallback.".to_owned(),
+        ));
+    }
     let Some(filename) = job.output_filename.clone() else {
         let msg = match job.stage {
             JobStage::Failed | JobStage::Cancelled => {
@@ -422,6 +435,95 @@ pub async fn download_output(
     Ok(resp)
 }
 
+/// `GET /api/jobs/:id/direct` — Short-lived, token-authenticated `302` redirect to a
+/// validated, cookie-free, CDN-allowlisted MP4 media URL (never logged or persisted).
+pub async fn direct_redirect(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Result<Response, AppError> {
+    let token = extract_token(&headers, query.token.as_deref());
+    let job = load_authorized_job(&state, &job_id, token)?;
+    if job.stage != JobStage::DirectReady {
+        return Err(AppError::Conflict(
+            "No active direct download is available for this job.".to_owned(),
+        ));
+    }
+    let Some(entry) = state.get_direct_url(&job.id, chrono::Utc::now()) else {
+        return Err(AppError::Conflict(
+            "Direct download link expired. Use server fallback to download this video.".to_owned(),
+        ));
+    };
+    if !crate::security::is_allowed_direct_cdn_url(&entry.url) {
+        state.remove_direct_url(&job.id);
+        return Err(AppError::Conflict(
+            "Direct download link failed validation. Use server fallback instead.".to_owned(),
+        ));
+    }
+
+    let loc = HeaderValue::from_str(&entry.url)
+        .map_err(|_| AppError::Internal("Invalid redirect header".to_owned()))?;
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::FOUND;
+    resp.headers_mut()
+        .insert(axum::http::header::LOCATION, loc);
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    Ok(resp)
+}
+
+/// `POST /api/jobs/:id/fallback` — Seamlessly switch a `direct_ready` job to server-side
+/// downloading without creating a duplicate job.
+pub async fn fallback_to_server(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let token = extract_token(&headers, query.token.as_deref());
+    let job = load_authorized_job(&state, &job_id, token)?;
+    if job.stage != JobStage::DirectReady {
+        return Err(AppError::Conflict(
+            "No active direct link is available for server fallback.".to_owned(),
+        ));
+    }
+    let jobs_dir = state.config.jobs_dir();
+    let disk_used = tokio::task::spawn_blocking(move || directory_size_bytes(&jobs_dir))
+        .await
+        .unwrap_or(0);
+    if disk_used >= state.config.max_disk_usage_bytes {
+        return Err(AppError::ServiceUnavailable(
+            "Server temporary storage is currently full. Please retry after expired jobs clear."
+                .to_owned(),
+        ));
+    }
+    // Acquire queue permit BEFORE consuming the direct URL so 503 never destroys the link.
+    let queue_permit = state
+        .queue_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            AppError::ServiceUnavailable(
+                "The download queue is currently full. Please retry shortly.".to_owned(),
+            )
+        })?;
+    let Some(link) = state.take_direct_for_fallback(&job.id) else {
+        return Err(AppError::Conflict(
+            "Server fallback has already started or direct link expired.".to_owned(),
+        ));
+    };
+    spawn_server_fallback(state, job.clone(), link, queue_permit).map_err(AppError::Internal)?;
+    Ok(Json(serde_json::json!({
+        "job_id": job.id,
+        "fallback_started": true,
+    })))
+}
+
 /// `POST /api/jobs/:id/cancel` — Cancel active subprocesses and clean up job state.
 pub async fn cancel_job(
     State(state): State<AppState>,
@@ -430,8 +532,17 @@ pub async fn cancel_job(
     Query(query): Query<TokenQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let token = extract_token(&headers, query.token.as_deref());
-    let job = load_authorized_job(&state, &job_id, token)?;
-    let cancelled = state.cancel_job(&job.id);
+    let mut job = load_authorized_job(&state, &job_id, token)?;
+    let mut cancelled = state.cancel_job(&job.id);
+    if job.stage == JobStage::DirectReady {
+        state.remove_direct_url(&job.id);
+        job.stage = JobStage::Cancelled;
+        job.error = Some("Job cancelled by user.".to_owned());
+        job.updated_at = chrono::Utc::now();
+        job.expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
+        state.publish_job(&job);
+        cancelled = true;
+    }
     Ok(Json(serde_json::json!({
         "job_id": job.id,
         "cancelled": cancelled,
@@ -562,6 +673,7 @@ fn content_type_for_filename(filename: &str) -> &'static str {
         "mp3" => "audio/mpeg",
         "opus" => "audio/ogg; codecs=opus",
         "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
         "flac" => "audio/flac",
         "webm" => "audio/webm",
         _ => "application/octet-stream",
@@ -608,6 +720,7 @@ mod tests {
         assert_eq!(content_type_for_filename("track.mp3"), "audio/mpeg");
         assert_eq!(content_type_for_filename("track.opus"), "audio/ogg; codecs=opus");
         assert_eq!(content_type_for_filename("track.ogg"), "audio/ogg");
+        assert_eq!(content_type_for_filename("track.wav"), "audio/wav");
         assert_eq!(content_type_for_filename("track.flac"), "audio/flac");
         assert_eq!(content_type_for_filename("bundle.zip"), "application/zip");
         assert_eq!(content_type_for_filename("unknown.bin"), "application/octet-stream");

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { EncoderKind, EncoderMode, JobRecord, JobStage } from './types';
+  import type { AudioStrategy, EncoderKind, EncoderMode, JobRecord, JobStage } from './types';
   import { formatBytes } from './wasm';
   import {
     iconAlert,
@@ -21,6 +21,9 @@
     onCancel: () => void;
     onReset: () => void;
     onManualDownload: () => void;
+    onFallbackToServer?: () => void;
+    fallbackPending?: boolean;
+    fallbackError?: string | null;
   }
 
   let {
@@ -32,7 +35,10 @@
     retentionMinutes = 60,
     onCancel,
     onReset,
-    onManualDownload
+    onManualDownload,
+    onFallbackToServer,
+    fallbackPending = false,
+    fallbackError = null
   }: Props = $props();
 
   const isOriginalJob = $derived(
@@ -41,7 +47,7 @@
 
   const STAGE_STEPS: { key: JobStage[]; label: string }[] = $derived([
     { key: ['resolving_urls'], label: 'Resolve' },
-    { key: ['extracting_playlists'], label: 'Playlist' },
+    { key: ['extracting_playlists', 'extracting_direct_url'], label: 'Inspect' },
     { key: ['downloading'], label: 'Download' },
     {
       key: ['remuxing', 'compressing'],
@@ -55,7 +61,7 @@
             : 'Process'
     },
     { key: ['packaging_zip'], label: 'Package' },
-    { key: ['ready', 'partial_failure'], label: 'Ready' },
+    { key: ['ready', 'direct_ready', 'partial_failure'], label: 'Ready' },
     { key: ['delivering', 'completed'], label: 'Deliver' }
   ]);
 
@@ -63,12 +69,14 @@
     queued: 'Queued for processing',
     resolving_urls: 'Resolving source',
     extracting_playlists: 'Extracting playlist entries',
+    extracting_direct_url: 'Extracting direct media URL',
+    direct_ready: 'Direct download ready (from source)',
     downloading: isOriginalJob
       ? 'Downloading original media'
       : 'Downloading source media',
     remuxing: 'Remuxing to MP4 (no re-encoding)',
     compressing: job.audio_only
-      ? 'Extracting and preparing audio files'
+      ? 'Extracting and converting audio'
       : 'Transcoding video to MP4',
     packaging_zip: job.audio_only ? 'Preparing audio ZIP archive' : 'Preparing ZIP archive',
     ready: 'Ready to download',
@@ -78,6 +86,23 @@
     failed: 'Job failed',
     cancelled: 'Job cancelled'
   });
+
+  function audioStrategyLabel(strategy: AudioStrategy, kbps: number | null): string {
+    switch (strategy) {
+      case 'copy':
+        return 'Audio copy';
+      case 'transcode_aac':
+        return kbps !== null ? `AAC ${kbps}k` : 'AAC';
+      case 'transcode_mp3':
+        return kbps !== null ? `MP3 ${kbps}k` : 'MP3';
+      case 'transcode_opus':
+        return kbps !== null ? `Opus ${kbps}k` : 'Opus';
+      case 'transcode_wav':
+        return 'WAV PCM';
+      case 'transcode_flac':
+        return 'FLAC';
+    }
+  }
 
   function fileExtUpper(name: string | null): string {
     if (!name) return '';
@@ -90,6 +115,7 @@
     job.stage === 'queued' ||
       job.stage === 'resolving_urls' ||
       job.stage === 'extracting_playlists' ||
+      job.stage === 'extracting_direct_url' ||
       job.stage === 'downloading' ||
       job.stage === 'remuxing' ||
       job.stage === 'compressing' ||
@@ -99,6 +125,7 @@
   let isDownloadable = $derived(
     Boolean(job.output_filename) &&
       (job.stage === 'ready' ||
+        job.stage === 'direct_ready' ||
         job.stage === 'partial_failure' ||
         job.stage === 'delivering' ||
         job.stage === 'completed')
@@ -109,6 +136,7 @@
       (job.overall_progress === null ||
         job.stage === 'resolving_urls' ||
         job.stage === 'extracting_playlists' ||
+        job.stage === 'extracting_direct_url' ||
         job.stage === 'remuxing' ||
         job.stage === 'packaging_zip' ||
         job.stage === 'queued')
@@ -121,20 +149,25 @@
     return -1;
   });
 
+  let isExpired = $derived(remainingText === 'Expired');
+
   function encoderLabel(mode: EncoderMode): string {
     if (job.audio_only) {
+      const fmtLabel = job.audio_format.toUpperCase();
       switch (mode) {
         case 'stream_copy':
-          return 'Audio copy (no re-encode)';
+          return `Audio copy (${fmtLabel})`;
         case 'stream_copy+cpu':
-          return 'Audio copy + CPU AAC';
+          return `Audio copy + CPU ${fmtLabel}`;
         case 'cpu':
-          return 'CPU audio encode (AAC)';
+          return `CPU audio encode (${fmtLabel})`;
         default:
-          return 'Mixed audio';
+          return `Mixed audio (${fmtLabel})`;
       }
     }
     switch (mode) {
+      case 'browser_direct':
+        return 'Direct from source (0 server bandwidth)';
       case 'direct':
         return 'Direct download (no FFmpeg)';
       case 'direct+remux':
@@ -183,7 +216,7 @@
         <span
           class="status-dot"
           class:is-active={isActive}
-          class:is-ok={job.stage === 'ready' || job.stage === 'delivering' || job.stage === 'completed'}
+          class:is-ok={job.stage === 'ready' || job.stage === 'direct_ready' || job.stage === 'delivering' || job.stage === 'completed'}
           class:is-warn={job.stage === 'partial_failure'}
           class:is-danger={job.stage === 'failed' || job.stage === 'cancelled'}
         ></span>
@@ -229,7 +262,7 @@
       <div
         class="progress-fill"
         class:is-indeterminate={isIndeterminate}
-        class:is-ok={job.stage === 'ready' || job.stage === 'delivering' || job.stage === 'completed'}
+        class:is-ok={job.stage === 'ready' || job.stage === 'direct_ready' || job.stage === 'delivering' || job.stage === 'completed'}
         class:is-warn={job.stage === 'partial_failure'}
         class:is-danger={job.stage === 'failed' || job.stage === 'cancelled'}
         style={`width: ${Math.max(2, Math.round(job.overall_progress ?? 0))}%`}
@@ -286,7 +319,9 @@
         <div>
           <p class="dl-filename mono">{job.output_filename}</p>
           <p class="dl-sub">
-            {#if job.output_kind === 'zip'}
+            {#if job.output_kind === 'direct'}
+              Direct browser download from source MP4
+            {:else if job.output_kind === 'zip'}
               {job.audio_only
                 ? 'ZIP archive of individual audio files'
                 : 'ZIP archive of individual MP4 files'}
@@ -295,37 +330,64 @@
             {:else}
               Verified MP4 video
             {/if}
-            · <span class="mono">{formatBytes(job.output_size_bytes)}</span>
+            {#if job.output_size_bytes !== null} · <span class="mono">{formatBytes(job.output_size_bytes)}</span>{/if}
             {#if autoTriggered} · Download started automatically{/if}
           </p>
         </div>
       </div>
 
       <div class="dl-actions">
-        <a
-          href={downloadUrl}
-          class="btn-primary dl-btn"
-          download={job.output_filename ?? undefined}
-          rel="noopener"
-          onclick={onManualDownload}
-        >
-          {@html iconDownload}
-          <span>
-            {#if job.output_kind === 'zip'}
-              Download ZIP
-            {:else if job.audio_only}
-              Download {fileExtUpper(job.output_filename) || 'Audio'}
-            {:else}
-              Download MP4
-            {/if}
-          </span>
-        </a>
+        {#if job.output_kind === 'direct' && isExpired}
+          <span class="badge badge-muted">Direct link expired</span>
+        {:else}
+          <a
+            href={downloadUrl}
+            class="btn-primary dl-btn"
+            download={job.output_filename ?? undefined}
+            target={job.output_kind === 'direct' ? '_blank' : undefined}
+            rel="noopener"
+            onclick={onManualDownload}
+          >
+            {@html iconDownload}
+            <span>
+              {#if job.output_kind === 'zip'}
+                Download ZIP
+              {:else if job.audio_only}
+                Download {fileExtUpper(job.output_filename) || 'Audio'}
+              {:else}
+                Download MP4
+              {/if}
+            </span>
+          </a>
+        {/if}
+        {#if job.output_kind === 'direct' && onFallbackToServer && !isExpired}
+          <button
+            type="button"
+            class="btn-ghost"
+            disabled={fallbackPending}
+            onclick={onFallbackToServer}
+          >
+            {fallbackPending ? 'Switching…' : 'Download via server instead'}
+          </button>
+        {/if}
       </div>
     </div>
 
+    {#if fallbackError}
+      <div class="notice notice-danger fallback-notice" role="alert">
+        <span class="notice-icon">{@html iconAlert}</span>
+        <span>{fallbackError}</span>
+      </div>
+    {/if}
+
     <div class="retention-bar mono">
-      <span>Retention: {remainingText}</span>
-      <span>Auto-extends by {retentionMinutes} min while downloading</span>
+      {#if job.output_kind === 'direct'}
+        <span>Direct link expires: {remainingText}</span>
+        <span>Not stored on TYDL server</span>
+      {:else}
+        <span>Retention: {remainingText}</span>
+        <span>Auto-extends by {retentionMinutes} min while downloading</span>
+      {/if}
     </div>
   {/if}
 
@@ -391,11 +453,7 @@
                 {/if}
                 {#if item.audio_strategy}
                   <span class="meta-pill">
-                    {item.audio_strategy === 'copy'
-                      ? 'Audio copy'
-                      : item.audio_bitrate_kbps !== null
-                        ? `AAC ${item.audio_bitrate_kbps}k`
-                        : 'AAC'}
+                    {audioStrategyLabel(item.audio_strategy, item.audio_bitrate_kbps)}
                   </span>
                 {/if}
               {:else if item.status === 'failed'}
@@ -685,6 +743,17 @@
     color: var(--color-success-text);
   }
 
+  .dl-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+
+  .fallback-notice {
+    margin-top: 0.75rem;
+  }
+
   .dl-btn {
     text-decoration: none;
     white-space: nowrap;
@@ -869,7 +938,12 @@
       justify-content: flex-start;
       padding-left: 1.55rem;
     }
-    .dl-actions,
+    .dl-actions {
+      width: 100%;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 0.5rem;
+    }
     .dl-btn {
       width: 100%;
     }

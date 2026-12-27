@@ -5,7 +5,6 @@
   interface Props {
     value: string;
     parsed: ParsedInput;
-    wasmReady: boolean;
     disabled?: boolean;
     minimal?: boolean;
     onPasteError?: (msg: string) => void;
@@ -14,7 +13,6 @@
   let {
     value = $bindable(),
     parsed,
-    wasmReady,
     disabled = false,
     minimal = false,
     onPasteError
@@ -70,13 +68,6 @@
   {:else}
     <div class="field-header">
       <label for="tydl-link-input" class="field-label">Link Area</label>
-      <span class="field-hint">
-        {#if wasmReady}
-          Instant validation · TikTok, YouTube videos &amp; playlists
-        {:else}
-          TikTok, YouTube videos &amp; playlists
-        {/if}
-      </span>
     </div>
   {/if}
 
@@ -175,11 +166,6 @@
     font-size: 0.875rem;
     font-weight: 600;
     color: var(--color-ink);
-  }
-
-  .field-hint {
-    font-size: 0.78125rem;
-    color: var(--color-ink-subtle);
   }
 
   .textarea-shell {

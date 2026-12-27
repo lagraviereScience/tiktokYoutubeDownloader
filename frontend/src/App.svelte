@@ -19,6 +19,7 @@
     type ColorThemeId
   } from './lib/theme';
   import {
+    buildDirectDownloadUrl,
     buildDownloadUrl,
     cancelJob,
     clearActiveJob,
@@ -26,13 +27,14 @@
     fetchHealth,
     fetchJob,
     loadActiveJob,
+    requestServerFallback,
     saveActiveJob,
     sendHeartbeat,
     subscribeJobEvents
   } from './lib/api';
   import { emptyParsedInput, initWasm, parseLinks, validateMaxSize } from './lib/wasm';
   import { iconAlert, iconBrandMark, iconDownload, iconSpinner } from './lib/icons';
-  import type { HealthInfo, JobRecord, QualityPreset } from './lib/types';
+  import type { AudioFormat, HealthInfo, JobRecord, QualityPreset } from './lib/types';
 
   let mode = $state<InterfaceMode>('basic');
   let showLegal = $state(false);
@@ -44,11 +46,14 @@
   let quality = $state<QualityPreset>('original');
   let maxSizeRaw = $state('');
   let audioOnly = $state(false);
+  let audioFormat = $state<AudioFormat>('m4a');
   let wasmReady = $state(false);
   let health = $state<HealthInfo | null>(null);
 
   let submitting = $state(false);
   let formError = $state<string | null>(null);
+  let fallbackPending = $state(false);
+  let fallbackError = $state<string | null>(null);
 
   let activeJob = $state<JobRecord | null>(null);
   let activeToken = $state<string | null>(null);
@@ -95,6 +100,7 @@
       (activeJob.stage === 'queued' ||
         activeJob.stage === 'resolving_urls' ||
         activeJob.stage === 'extracting_playlists' ||
+        activeJob.stage === 'extracting_direct_url' ||
         activeJob.stage === 'downloading' ||
         activeJob.stage === 'remuxing' ||
         activeJob.stage === 'compressing' ||
@@ -108,7 +114,11 @@
   );
 
   let downloadUrl = $derived(
-    activeJob && activeToken ? buildDownloadUrl(activeJob.id, activeToken) : ''
+    activeJob && activeToken
+      ? activeJob.output_kind === 'direct'
+        ? buildDirectDownloadUrl(activeJob.id, activeToken)
+        : buildDownloadUrl(activeJob.id, activeToken)
+      : ''
   );
 
   let remainingText = $derived.by(() => {
@@ -230,10 +240,16 @@
         if (
           allowAutoDownload &&
           updated.output_filename &&
-          (updated.stage === 'ready' || updated.stage === 'partial_failure') &&
+          (updated.stage === 'ready' ||
+            updated.stage === 'direct_ready' ||
+            updated.stage === 'partial_failure') &&
           autoTriggeredFor !== updated.id
         ) {
-          triggerBrowserDownload(updated.id, token, updated.output_filename);
+          const url =
+            updated.output_kind === 'direct'
+              ? buildDirectDownloadUrl(updated.id, token)
+              : buildDownloadUrl(updated.id, token);
+          triggerBrowserDownload(updated.id, url, updated.output_filename);
           if (prevStage !== updated.stage) {
             progressContainer?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           }
@@ -259,16 +275,31 @@
     }, 30000);
   }
 
-  function triggerBrowserDownload(jobId: string, token: string, filename: string) {
+  function triggerBrowserDownload(jobId: string, url: string, filename: string) {
     autoTriggeredFor = jobId;
     const anchor = document.createElement('a');
-    anchor.href = buildDownloadUrl(jobId, token);
+    anchor.href = url;
     anchor.download = filename;
     anchor.rel = 'noopener';
     anchor.style.display = 'none';
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
+  }
+
+  async function handleFallbackToServer() {
+    if (!activeJob || !activeToken || fallbackPending) return;
+    fallbackPending = true;
+    fallbackError = null;
+    try {
+      await requestServerFallback(activeJob.id, activeToken);
+      autoTriggeredFor = null;
+    } catch (err) {
+      fallbackError =
+        err instanceof Error ? err.message : 'Could not start server download fallback.';
+    } finally {
+      fallbackPending = false;
+    }
   }
 
   async function handleSubmit(event: SubmitEvent) {
@@ -283,14 +314,29 @@
       return;
     }
 
-    // Basic mode uses original quality and no size cap; shared audioOnly applies in both modes.
+    // Basic mode uses original quality and no size cap; single non-playlist video tries browser-direct first.
     const submitQuality: QualityPreset = mode === 'basic' ? 'original' : quality;
     const submitMaxSize: number | null =
       mode === 'basic' || audioOnly ? null : maxSizeValidation.value;
+    const preferDirect =
+      mode === 'basic' &&
+      !audioOnly &&
+      !wantsZip &&
+      parsed.valid.length === 1 &&
+      parsed.valid[0].kind === 'video' &&
+      !parsed.valid[0].playlist_id;
 
     submitting = true;
     try {
-      const result = await createJob(rawInput, submitQuality, submitMaxSize, true, audioOnly);
+      const result = await createJob(
+        rawInput,
+        submitQuality,
+        submitMaxSize,
+        true,
+        audioOnly,
+        audioFormat,
+        preferDirect
+      );
       autoTriggeredFor = null;
       attachJob(result.job, result.download_token, true);
       await tick();
@@ -318,6 +364,8 @@
     activeToken = null;
     autoTriggeredFor = null;
     formError = null;
+    fallbackError = null;
+    fallbackPending = false;
   }
 
   function handleManualDownload() {
@@ -385,7 +433,7 @@
           <h1>{audioOnly ? 'Download TikTok & YouTube audio' : 'Download TikTok & YouTube as MP4'}</h1>
           <p>
             {#if audioOnly}
-              Paste videos or full YouTube playlists to extract the best available audio track without video (M4A, MP3, Opus, OGG, or FLAC).
+              Paste videos or full YouTube playlists to extract audio without video (M4A, MP3, Opus, WAV, or FLAC).
             {:else}
               Paste videos or full YouTube playlists. Original picks the best compatible MP4 with no
               re-encoding; remuxing or transcoding runs only when needed or requested.
@@ -409,7 +457,6 @@
         <LinkArea
           bind:value={rawInput}
           {parsed}
-          {wasmReady}
           disabled={submitting}
           minimal={mode === 'basic'}
           onPasteError={(msg) => (formError = msg)}
@@ -422,6 +469,7 @@
             bind:quality
             bind:maxSizeRaw
             bind:audioOnly
+            bind:audioFormat
             maxSizeError={maxSizeValidation.error}
             disabled={submitting}
             onAudioOnlyChange={() => {
@@ -440,6 +488,7 @@
         {#if mode === 'basic'}
           <AudioOnlyToggle
             bind:checked={audioOnly}
+            bind:audioFormat
             disabled={submitting}
             compact
             id="tydl-audio-only-basic"
@@ -499,6 +548,9 @@
           onCancel={handleCancel}
           onReset={handleReset}
           onManualDownload={handleManualDownload}
+          onFallbackToServer={handleFallbackToServer}
+          {fallbackPending}
+          {fallbackError}
         />
       </div>
     {/if}

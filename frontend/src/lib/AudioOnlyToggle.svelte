@@ -1,8 +1,10 @@
 <script lang="ts">
   import { iconAudio } from './icons';
+  import type { AudioFormat } from './types';
 
   interface Props {
     checked: boolean;
+    audioFormat: AudioFormat;
     disabled?: boolean;
     compact?: boolean;
     id?: string;
@@ -11,6 +13,7 @@
 
   let {
     checked = $bindable(),
+    audioFormat = $bindable(),
     disabled = false,
     compact = false,
     id = 'tydl-audio-only',
@@ -18,20 +21,30 @@
   }: Props = $props();
 
   const descId = $derived(`${id}-desc`);
+  const selectId = $derived(`${id}-format`);
+  const formatDisabled = $derived(disabled || !checked);
+
+  const formats: { value: AudioFormat; label: string }[] = [
+    { value: 'm4a', label: 'M4A (AAC)' },
+    { value: 'mp3', label: 'MP3' },
+    { value: 'opus', label: 'Opus' },
+    { value: 'wav', label: 'WAV' },
+    { value: 'flac', label: 'FLAC' }
+  ];
 </script>
 
-<div class="audio-toggle-wrap" class:is-compact={compact} class:is-disabled={disabled}>
+<div class="audio-row" class:is-compact={compact} class:is-disabled={disabled}>
   <label for={id} class="audio-toggle-label" class:is-active={checked}>
     <span class="audio-icon" aria-hidden="true">{@html iconAudio}</span>
     <span class="audio-copy">
       <span class="audio-title">Audio only</span>
       {#if !compact}
         <span id={descId} class="audio-desc">
-          Extract the best audio track without downloading video (M4A, MP3, Opus, OGG, or FLAC).
+          Extract audio without video. Preserves original stream when compatible.
         </span>
       {:else}
         <span id={descId} class="sr-only">
-          Extract the best audio track without downloading video.
+          Extract audio without video.
         </span>
       {/if}
     </span>
@@ -52,22 +65,42 @@
       </span>
     </span>
   </label>
+
+  <div class="format-select-wrap">
+    <label for={selectId} class="sr-only">Audio output format</label>
+    <select
+      id={selectId}
+      class="format-select"
+      bind:value={audioFormat}
+      disabled={formatDisabled}
+    >
+      {#each formats as f (f.value)}
+        <option value={f.value}>{f.label}</option>
+      {/each}
+    </select>
+  </div>
 </div>
 
 <style>
-  .audio-toggle-wrap {
+  .audio-row {
+    display: flex;
+    align-items: stretch;
+    gap: 0.6rem;
     width: 100%;
   }
 
-  .audio-toggle-wrap.is-compact {
-    display: flex;
+  .audio-row.is-compact {
     justify-content: center;
+    flex-wrap: wrap;
+    align-items: center;
   }
 
   .audio-toggle-label {
     display: flex;
     align-items: center;
     gap: 0.7rem;
+    flex: 1;
+    min-width: 0;
     padding: 0.7rem 0.9rem;
     border: 1px solid var(--color-border);
     border-radius: var(--radius-control);
@@ -79,10 +112,10 @@
       color 160ms var(--ease-out-expo);
   }
 
-  .audio-toggle-wrap.is-compact .audio-toggle-label {
+  .audio-row.is-compact .audio-toggle-label {
+    flex: 0 0 auto;
     padding: 0.45rem 0.85rem;
     gap: 0.6rem;
-    background: var(--color-surface-secondary);
   }
 
   .audio-toggle-label:hover:not(:has(.switch-input:disabled)) {
@@ -94,7 +127,7 @@
     border-color: var(--color-accent-border);
   }
 
-  .audio-toggle-wrap.is-disabled .audio-toggle-label {
+  .audio-row.is-disabled .audio-toggle-label {
     background: var(--color-disabled-bg);
     border-color: var(--color-disabled-border);
     cursor: not-allowed;
@@ -106,7 +139,6 @@
     justify-content: center;
     color: var(--color-text-secondary);
     flex-shrink: 0;
-    transition: color 160ms var(--ease-out-expo);
   }
 
   .audio-toggle-label.is-active .audio-icon {
@@ -126,6 +158,7 @@
     font-weight: 600;
     line-height: 1.25;
     color: var(--color-text);
+    white-space: nowrap;
   }
 
   .audio-toggle-label.is-active .audio-title {
@@ -138,9 +171,9 @@
     color: var(--color-text-secondary);
   }
 
-  .audio-toggle-wrap.is-disabled .audio-title,
-  .audio-toggle-wrap.is-disabled .audio-desc,
-  .audio-toggle-wrap.is-disabled .audio-icon {
+  .audio-row.is-disabled .audio-title,
+  .audio-row.is-disabled .audio-desc,
+  .audio-row.is-disabled .audio-icon {
     color: var(--color-disabled-text);
   }
 
@@ -208,5 +241,53 @@
 
   .switch-input:disabled + .switch-track .switch-thumb {
     background: var(--color-disabled-text);
+  }
+
+  .format-select-wrap {
+    display: flex;
+    align-items: stretch;
+    flex-shrink: 0;
+  }
+
+  .format-select {
+    font-family: var(--font-sans);
+    font-size: 0.84375rem;
+    font-weight: 500;
+    color: var(--color-text);
+    background: var(--color-surface);
+    border: 1px solid var(--color-border-strong);
+    border-radius: var(--radius-control);
+    padding: 0.45rem 0.75rem;
+    min-width: 122px;
+    min-height: 40px;
+    cursor: pointer;
+    transition: border-color 160ms var(--ease-out-expo),
+      background-color 160ms var(--ease-out-expo),
+      color 160ms var(--ease-out-expo);
+  }
+
+  .format-select:hover:not(:disabled) {
+    border-color: var(--color-focus);
+  }
+
+  .format-select:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  .format-select:disabled {
+    background: var(--color-disabled-bg);
+    border-color: var(--color-disabled-border);
+    color: var(--color-disabled-text);
+    cursor: not-allowed;
+  }
+
+  @media (max-width: 560px) {
+    .audio-row:not(.is-compact) {
+      flex-direction: column;
+    }
+    .audio-row:not(.is-compact) .format-select {
+      width: 100%;
+    }
   }
 </style>

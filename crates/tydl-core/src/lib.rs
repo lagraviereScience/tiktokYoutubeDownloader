@@ -14,8 +14,8 @@ pub use sanitize::{
     unique_media_filename, unique_mp4_filename,
 };
 pub use types::{
-    AudioStrategy, EncoderKind, InvalidLink, ItemStatus, JobStage, LinkKind, ParsedInput, Platform,
-    QualityPreset, SizeBudget, ValidatedLink,
+    AudioFormat, AudioStrategy, EncoderKind, InvalidLink, ItemStatus, JobStage, LinkKind,
+    ParsedInput, Platform, QualityPreset, SizeBudget, ValidatedLink,
 };
 pub use url_parser::{
     is_valid_yt_id, parse_links, validate_single_url, DEFAULT_MAX_LINKS, MAX_URL_LENGTH,

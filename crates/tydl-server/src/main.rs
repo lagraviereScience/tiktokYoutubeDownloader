@@ -123,6 +123,8 @@ async fn run() -> Result<(), String> {
         .route("/jobs/{id}", get(api::get_job))
         .route("/jobs/{id}/events", get(api::job_events))
         .route("/jobs/{id}/download", get(api::download_output))
+        .route("/jobs/{id}/direct", get(api::direct_redirect))
+        .route("/jobs/{id}/fallback", post(api::fallback_to_server))
         .route("/jobs/{id}/cancel", post(api::cancel_job))
         .route("/jobs/{id}/heartbeat", post(api::heartbeat));
 
