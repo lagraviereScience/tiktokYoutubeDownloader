@@ -54,6 +54,16 @@ export function parseLinks(input: string): ParsedInput {
   return emptyParsedInput();
 }
 
+export function parseMaxSizeInput(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : NaN;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return Number(trimmed);
+}
+
 export function validateMaxSize(mb: number): { ok: boolean; error: string | null } {
   if (wasmMod) {
     try {

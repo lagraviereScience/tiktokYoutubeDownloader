@@ -1,11 +1,11 @@
 <script lang="ts">
   import AudioOnlyToggle from './AudioOnlyToggle.svelte';
   import type { AudioFormat, QualityPreset } from './types';
-  import { estimateBudget } from './wasm';
+  import { estimateBudget, parseMaxSizeInput } from './wasm';
 
   interface Props {
     quality: QualityPreset;
-    maxSizeRaw: string;
+    maxSizeRaw: string | number | null;
     audioOnly: boolean;
     audioFormat: AudioFormat;
     maxSizeError?: string | null;
@@ -54,10 +54,8 @@
 
   let budgetPreview = $derived.by(() => {
     if (audioOnly) return null;
-    const trimmed = maxSizeRaw.trim();
-    if (!trimmed) return null;
-    const mb = Number(trimmed);
-    if (!Number.isFinite(mb) || mb < 0.5) return null;
+    const mb = parseMaxSizeInput(maxSizeRaw);
+    if (mb === null || !Number.isFinite(mb) || mb < 0.5) return null;
     return estimateBudget(mb, 60, quality);
   });
 </script>

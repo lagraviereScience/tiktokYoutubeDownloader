@@ -32,7 +32,13 @@
     sendHeartbeat,
     subscribeJobEvents
   } from './lib/api';
-  import { emptyParsedInput, initWasm, parseLinks, validateMaxSize } from './lib/wasm';
+  import {
+    emptyParsedInput,
+    initWasm,
+    parseLinks,
+    parseMaxSizeInput,
+    validateMaxSize
+  } from './lib/wasm';
   import { iconAlert, iconBrandMark, iconDownload, iconSpinner } from './lib/icons';
   import type { AudioFormat, HealthInfo, JobRecord, QualityPreset } from './lib/types';
 
@@ -44,7 +50,7 @@
   let colorTheme = $state<ColorThemeId>(loadStoredColorTheme());
   let rawInput = $state('');
   let quality = $state<QualityPreset>('original');
-  let maxSizeRaw = $state('');
+  let maxSizeRaw = $state<string | number | null>('');
   let audioOnly = $state(false);
   let audioFormat = $state<AudioFormat>('m4a');
   let wasmReady = $state(false);
@@ -88,9 +94,8 @@
   });
 
   let maxSizeValidation = $derived.by(() => {
-    const trimmed = maxSizeRaw.trim();
-    if (!trimmed) return { ok: true, value: null as number | null, error: null as string | null };
-    const mb = Number(trimmed);
+    const mb = parseMaxSizeInput(maxSizeRaw);
+    if (mb === null) return { ok: true, value: null as number | null, error: null as string | null };
     const check = validateMaxSize(mb);
     return { ok: check.ok, value: check.ok ? mb : null, error: check.error };
   });
